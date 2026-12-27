@@ -1,0 +1,453 @@
+"""
+Autonomous 5-Stage NSE Options Orchestrator (Principal: ₹20,000 | Focus: NSE).
+
+Executes the exact 5-step workflow every cycle:
+  1. Pull Data & Verify (Live NIFTY 50, History, NSE V3 Option Chain, Lot Size)
+  2. Research & Analyze (LightGBM + Option Chain PCR/MaxPain/OI Walls + Heavyweights)
+  3. News Cross-Check (NSE Corporate Filings via ProsusAI/finbert)
+  4. Evaluation (BUY + SELL Market Charges + Black-Scholes Theta Decay + Qwen2.5)
+  5. Action (Execute BUY / Theta-Decay EXIT / SL-Target EXIT / HOLD & Encrypt Snapshot)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Optional
+
+from .ai_ml_brain import NseOptionsBrain
+from .crypto_publisher import save_encrypted_json
+from .groww_broker import GrowwOptionsLedger, now_ist, today_ist_str
+from .mcp_market_client import NseBseMcpClient
+
+MAX_TRADES_PER_DAY = 2
+DAILY_MAX_LOSS_INR = -1200.0  # Max -6% of ₹20,000 principal in any single session
+
+
+def parse_hhmm_to_minutes(hhmm: str) -> int:
+    h, m = hhmm.strip().split(":")
+    return int(h) * 60 + int(m)
+
+
+def current_ist_minutes() -> int:
+    dt = now_ist()
+    return dt.hour * 60 + dt.minute
+
+
+def git_sync_encrypted_state(repo_root: Path, commit_msg: str) -> bool:
+    try:
+        subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
+        diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
+        if diff.returncode == 0:
+            return False
+        subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_root, check=True)
+        subprocess.run(["git", "pull", "--rebase", "origin"], cwd=repo_root, check=False)
+        subprocess.run(["git", "push"], cwd=repo_root, check=True)
+        return True
+    except Exception:
+        return False
+
+
+class NseOptionsOrchestrator:
+    def __init__(
+        self,
+        repo_root: Path,
+        passcode: str,
+        state_dir: Optional[Path] = None,
+        llm_mode: str = "auto",
+        git_auto_push: bool = False,
+    ) -> None:
+        self.repo_root = repo_root
+        self.passcode = passcode
+        self.state_dir = state_dir or (repo_root / "data")
+        self.encrypted_web_path = repo_root / "docs" / "encrypted_state.json"
+        self.git_auto_push = git_auto_push
+
+        self.ledger = GrowwOptionsLedger(state_dir=self.state_dir, passcode=passcode)
+        self.mcp = NseBseMcpClient(local_repo_dir=repo_root / "nse-bse-mcp", auto_start=True)
+        self.brain = NseOptionsBrain(llm_mode=llm_mode)
+        self._trained_today: Optional[str] = None
+        self._last_git_push_ts: float = 0.0
+
+    def publish_state(self, force_git_push: bool = False) -> None:
+        self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
+        self.ledger.save(keep_local_plain=False)
+        payload = self.ledger.export_dashboard_payload()
+        save_encrypted_json(payload, self.passcode, self.encrypted_web_path)
+
+        if self.git_auto_push:
+            now_ts = time.time()
+            if force_git_push or (now_ts - self._last_git_push_ts >= 90.0):
+                git_sync_encrypted_state(
+                    self.repo_root,
+                    f"chore(options-monitor): update encrypted ₹20K NSE state [{now_ist().strftime('%H:%M:%S IST')}]",
+                )
+                self._last_git_push_ts = now_ts
+
+    def run_five_stage_cycle(self, allow_new_entries: bool = True) -> None:
+        """
+        Executes the strict 5-stage pipeline:
+        1. Pull & Verify -> 2. Research & Analyze -> 3. News Cross-Check -> 4. Evaluation -> 5. Action
+        """
+        # ==============================================================
+        # STAGE 1: PULL THE DATA AND VERIFY
+        # ==============================================================
+        spot_info = self.mcp.get_nifty_spot_and_breadth()
+        hist_df = self.mcp.get_nifty_historical_ohlcv()
+        chain = self.mcp.get_nifty_option_chain_bundle(
+            spot_hint=spot_info.get("nifty50"),
+            vix_hint=spot_info.get("india_vix"),
+        )
+        ok, verify_msg = self.mcp.verify_pulled_bundle(spot_info, hist_df, chain)
+        self.ledger.update_pipeline_stage("stage_1_pull_verify", "PASS" if ok else "FAIL", verify_msg)
+
+        if not ok:
+            self.ledger.log_thought("WARN", "STAGE1-VERIFY", verify_msg)
+            self.publish_state()
+            return
+
+        # Train daily LightGBM models once per trading day on verified NIFTY 50 history
+        today = today_ist_str()
+        if self._trained_today != today:
+            train_msg = self.brain.train_nifty_models(hist_df)
+            self.ledger.log_thought("INFO", "STAGE2-ML", train_msg)
+            self._trained_today = today
+
+        # Save live NSE market & Option Chain snapshot for Private Webpage
+        self.ledger.state["market_snapshot"] = {
+            "nifty50": spot_info["nifty50"],
+            "nifty_change_pct": spot_info["nifty_change_pct"],
+            "nifty_vwap": spot_info["nifty_vwap"],
+            "india_vix": spot_info["india_vix"],
+            "nearest_expiry": chain["expiry"],
+            "nifty_lot_size": chain["lot_size"],
+            "atm_strike": chain["atm_strike"],
+            "nifty_pcr": chain["pcr"],
+            "max_pain": chain["max_pain"],
+            "call_oi_wall": chain["call_oi_wall"],
+            "put_oi_floor": chain["put_oi_floor"],
+            "advances": spot_info["advances"],
+            "declines": spot_info["declines"],
+            "heavyweights_green": spot_info["heavyweights_green"],
+            "heavyweights_total": spot_info["heavyweights_total"],
+            "market_open": spot_info["market_open"],
+            "regime": "UNKNOWN",
+            "data_source": chain["source"],
+        }
+        self.ledger.state["option_chain_window"] = chain["strikes"]
+
+        # ==============================================================
+        # IF CURRENTLY HOLDING AN OPEN OPTION: ALWAYS CHECK DECAY VALUE!
+        # ==============================================================
+        open_pos = self.ledger.state.get("open_position")
+        if open_pos:
+            self.ledger.state["bot_status"] = f"HOLDING ({open_pos['contract_symbol']})"
+            live_prem, live_iv = self.mcp.lookup_specific_option_quote(
+                expiry=open_pos["expiry"],
+                strike=float(open_pos["strike"]),
+                option_type=open_pos["option_type"],
+                spot_hint=float(spot_info["nifty50"]),
+                vix_hint=float(spot_info.get("india_vix") or 14.5),
+            )
+            ist_min = current_ist_minutes()
+
+            self.ledger.update_pipeline_stage(
+                "stage_2_research_analyze",
+                "ACTIVE_HOLD",
+                f"Monitoring held {open_pos['contract_symbol']} @ ₹{live_prem:.2f} (Spot {spot_info['nifty50']:,.2f}, IV {live_iv}%).",
+            )
+
+            headlines = self.mcp.get_nse_market_news_headlines(days_back=2)
+            news = self.brain.crosscheck_news(headlines, open_pos["option_type"])
+            self.ledger.update_pipeline_stage("stage_3_news_crosscheck", "PASS" if not news["conflict"] else "WARN", news["summary"])
+
+            # Stage 4: Always recompute Theta Decay Value, Trailing SL, Target & 15:15 Mandatory Square-off
+            trigger = self.ledger.refresh_holding_and_check_decay(
+                live_premium=live_prem,
+                live_spot=float(spot_info["nifty50"]),
+                live_iv=live_iv,
+            )
+            ds = (self.ledger.state["open_position"] or {}).get("decay_status", {})
+            dp = ds.get("profile", {})
+
+            if ist_min >= parse_hhmm_to_minutes("15:15") and not trigger:
+                trigger = "MANDATORY_1515_NSE_FNO_SQUAREOFF"
+            elif news.get("severe_halt") and not trigger:
+                trigger = "NEWS_RISK_EMERGENCY_EXIT"
+
+            eval_msg = (
+                f"Decay Check: Theta=₹{dp.get('theta_per_lot_day', 0):.0f}/day (₹{dp.get('theta_per_lot_hour', 0):.1f}/hr), "
+                f"Bled so far ~₹{ds.get('estimated_theta_bled_inr', 0):.0f}, Extrinsic={dp.get('extrinsic_pct_of_premium', 0)}% "
+                f"[{dp.get('decay_severity', 'OK')}]."
+            )
+            self.ledger.update_pipeline_stage("stage_4_evaluation", "EXIT_SIGNAL" if trigger else "HOLD_OK", eval_msg)
+
+            # Stage 5: Action
+            if trigger:
+                closed = self.ledger.close_option_sell(live_prem, float(spot_info["nifty50"]), trigger)
+                self.ledger.update_pipeline_stage(
+                    "stage_5_action",
+                    "EXECUTED_SELL",
+                    f"SOLD {open_pos['contract_symbol']} @ ₹{live_prem:.2f} ({trigger}) | Net P&L ₹{closed['net_pnl']:+.2f} after BUY+SELL charges.",
+                )
+                self.publish_state(force_git_push=True)
+            else:
+                self.ledger.update_pipeline_stage(
+                    "stage_5_action",
+                    "HOLDING",
+                    f"Holding {open_pos['contract_symbol']} (SL ₹{self.ledger.state['open_position']['stop_loss_premium']:.2f} / Target ₹{open_pos['target_premium']:.2f}).",
+                )
+                self.publish_state()
+            return
+
+        # ==============================================================
+        # STAGE 2: RESEARCH & ANALYZE (FLAT — SCANNING FOR OPTION ENTRY)
+        # ==============================================================
+        research = self.brain.research_and_rank_strikes(
+            spot_info=spot_info,
+            chain_bundle=chain,
+            ledger_max_lots_fn=self.ledger.max_affordable_lots,
+        )
+        self.ledger.state["market_snapshot"]["regime"] = research["bias"]
+        self.ledger.state["latest_candidates"] = research["candidates"][:8]
+        self.ledger.update_pipeline_stage("stage_2_research_analyze", "PASS", research["summary"])
+
+        # ==============================================================
+        # STAGE 3: NEWS CROSS-CHECK
+        # ==============================================================
+        top_opt_type = research["candidates"][0]["option_type"] if research["candidates"] else "CE"
+        headlines = self.mcp.get_nse_market_news_headlines(days_back=3)
+        news_check = self.brain.crosscheck_news(headlines, top_opt_type)
+        self.ledger.update_pipeline_stage(
+            "stage_3_news_crosscheck",
+            "VETO" if (news_check["conflict"] or news_check["severe_halt"]) else "PASS",
+            news_check["summary"],
+        )
+
+        # ==============================================================
+        # STAGE 4: EVALUATION (MARKET CHARGES + THETA DECAY + QWEN2.5)
+        # ==============================================================
+        evaluation = self.brain.evaluate_option_trade(
+            research=research,
+            news_check=news_check,
+            cash_balance=float(self.ledger.state["cash_balance"]),
+        )
+        self.ledger.update_pipeline_stage(
+            "stage_4_evaluation",
+            "APPROVED" if evaluation["action"] == "BUY" else "WAIT",
+            evaluation["reason"],
+        )
+
+        # ==============================================================
+        # STAGE 5: ACTION
+        # ==============================================================
+        if not allow_new_entries:
+            self.ledger.update_pipeline_stage(
+                "stage_5_action",
+                "OBSERVE_ONLY",
+                "Observation window / snapshot scan — no live entry placed.",
+            )
+            self.publish_state()
+            return
+
+        if self.ledger.realized_net_pnl_today() <= DAILY_MAX_LOSS_INR:
+            self.ledger.state["bot_status"] = "DAILY_RISK_CAP_REACHED"
+            self.ledger.update_pipeline_stage("stage_5_action", "RISK_LOCK", "Daily -6% loss cap hit — protecting ₹20,000 principal.")
+            self.publish_state()
+            return
+
+        if self.ledger.trades_today_count() >= MAX_TRADES_PER_DAY:
+            self.ledger.state["bot_status"] = "MAX_DAILY_TRADES_COMPLETED"
+            self.ledger.update_pipeline_stage("stage_5_action", "DONE_TODAY", "Max 2 high-conviction option trades completed today.")
+            self.publish_state()
+            return
+
+        if evaluation["action"] == "BUY" and evaluation.get("candidate"):
+            c = evaluation["candidate"]
+            pos = self.ledger.open_option_buy(
+                underlying=c["underlying"],
+                expiry=c["expiry"],
+                strike=float(c["strike"]),
+                option_type=c["option_type"],
+                lot_size=int(c["lot_size"]),
+                lots=int(c["lots"]),
+                premium=float(c["ltp"]),
+                spot=float(spot_info["nifty50"]),
+                iv_pct=float(c["iv_pct"]),
+                stop_loss_premium=float(evaluation["sl_premium"]),
+                target_premium=float(evaluation["target_premium"]),
+                ml_confidence=float(c["ml_win_prob"]),
+                finbert_sentiment=news_check["sentiment"],
+                finbert_score=float(news_check["score"]),
+                ai_thesis=evaluation["reason"],
+            )
+            if pos:
+                self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
+                self.ledger.update_pipeline_stage(
+                    "stage_5_action",
+                    "EXECUTED_BUY",
+                    f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f}).",
+                )
+                self.publish_state(force_git_push=True)
+                return
+
+        self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+        self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", evaluation["reason"])
+        self.ledger.log_thought("INFO", "EVAL", evaluation["reason"])
+        self.publish_state()
+
+    def run_market_session_loop(self, until_ist_hhmm: str = "15:33") -> None:
+        dt = now_ist()
+        today = dt.strftime("%Y-%m-%d")
+
+        if dt.weekday() >= 5:
+            self.ledger.state["bot_status"] = "SLEEPING_WEEKEND"
+            self.ledger.log_thought("INFO", "SCHEDULE", f"{today} is a weekend. NSE F&O closed — ₹20,000 principal safe (₹0 weekend Theta exposure).")
+            self.publish_state(force_git_push=True)
+            return
+
+        if self.mcp.is_nse_holiday(today):
+            self.ledger.state["bot_status"] = "SLEEPING_NSE_HOLIDAY"
+            self.ledger.log_thought("INFO", "SCHEDULE", f"{today} is an official NSE trading holiday — skipping session.")
+            self.publish_state(force_git_push=True)
+            return
+
+        if not self.ledger.register_trading_session(today):
+            self.ledger.state["bot_status"] = "CHALLENGE_COMPLETED_5_SESSIONS"
+            self.publish_state(force_git_push=True)
+            return
+
+        cutoff_min = parse_hhmm_to_minutes(until_ist_hhmm)
+
+        while current_ist_minutes() < cutoff_min:
+            now_m = current_ist_minutes()
+
+            if now_m < parse_hhmm_to_minutes("09:15"):
+                self.ledger.state["bot_status"] = "PRE_MARKET_STANDBY (Opens 09:15 IST)"
+                self.publish_state()
+                time.sleep(30)
+                continue
+
+            if now_m < parse_hhmm_to_minutes("09:30"):
+                self.ledger.state["bot_status"] = "OPENING_IV_SETTLE_WINDOW (09:15-09:30 IST)"
+                self.run_five_stage_cycle(allow_new_entries=False)
+                time.sleep(30)
+                continue
+
+            if now_m < parse_hhmm_to_minutes("14:35"):
+                self.run_five_stage_cycle(allow_new_entries=True)
+                sleep_s = 20 if self.ledger.state.get("open_position") else 45
+                time.sleep(sleep_s)
+                continue
+
+            if now_m < parse_hhmm_to_minutes("15:15"):
+                # Post-14:35: monitor held option & Theta decay only; no late-day entries
+                self.run_five_stage_cycle(allow_new_entries=False)
+                time.sleep(20)
+                continue
+
+            if now_m < parse_hhmm_to_minutes("15:31"):
+                if self.ledger.state.get("open_position"):
+                    self.run_five_stage_cycle(allow_new_entries=False)
+                self.ledger.state["bot_status"] = "EOD_SQUARED_OFF_ZERO_OVERNIGHT_THETA"
+                self.publish_state(force_git_push=True)
+                time.sleep(30)
+                continue
+
+            break
+
+        if cutoff_min >= parse_hhmm_to_minutes("15:30"):
+            self.ledger.state["bot_status"] = "MARKET_CLOSED_AUTO_SHUTDOWN"
+            self.ledger._append_equity_point(f"EOD Close ({today})")
+            self.ledger.log_thought(
+                "INFO",
+                "EOD",
+                f"NSE Options Session {today} complete. Net Equity: ₹{self.ledger.current_net_equity():,.2f} "
+                f"(BUY Charges ₹{self.ledger.state['total_buy_charges_paid']:.2f} + SELL Charges ₹{self.ledger.state['total_sell_charges_paid']:.2f}).",
+            )
+        else:
+            self.ledger.state["bot_status"] = "MIDDAY_SESSION_HANDOFF"
+        self.publish_state(force_git_push=True)
+
+    def shutdown(self) -> None:
+        self.mcp.close()
+
+
+def start_colab_fastapi_server(repo_root: Path, port: int = 8080) -> None:
+    import threading
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.responses import FileResponse, JSONResponse
+
+    app = FastAPI(title="₹20,000 NSE Options Private Monitor (Read-Only)")
+    docs_dir = repo_root / "docs"
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(docs_dir / "index.html")
+
+    @app.get("/encrypted_state.json")
+    def encrypted_state() -> JSONResponse:
+        enc_file = docs_dir / "encrypted_state.json"
+        if not enc_file.exists():
+            return JSONResponse({"error": "State initializing"}, status_code=503)
+        import json as _json
+        return JSONResponse(
+            _json.loads(enc_file.read_text(encoding="utf-8")),
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    thread = threading.Thread(
+        target=lambda: uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning"),
+        daemon=True,
+    )
+    thread.start()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="₹20,000 NSE Options 5-Stage Strategy Runner")
+    parser.add_argument("--mode", choices=["session", "single-scan"], default="session")
+    parser.add_argument("--until-ist", default="15:33", help="Stop time in HH:MM IST")
+    parser.add_argument("--llm-mode", choices=["auto", "finbert_only"], default="auto")
+    parser.add_argument("--state-dir", default=None, help="Directory for persistent ledger.enc")
+    parser.add_argument("--git-push", action="store_true", help="Auto-commit & push encrypted state")
+    parser.add_argument("--serve-port", type=int, default=0, help="Serve private monitor webpage on port")
+    parser.add_argument("--allow-entry-in-scan", action="store_true", help="Allow paper entry during single-scan")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    passcode = os.environ.get("MONITOR_PASSCODE", "").strip()
+    if not passcode:
+        raise SystemExit("ERROR: Environment variable MONITOR_PASSCODE is required (minimum 4 chars).")
+
+    if args.serve_port > 0:
+        start_colab_fastapi_server(repo_root, port=args.serve_port)
+
+    orch = NseOptionsOrchestrator(
+        repo_root=repo_root,
+        passcode=passcode,
+        state_dir=Path(args.state_dir) if args.state_dir else None,
+        llm_mode=args.llm_mode,
+        git_auto_push=args.git_push,
+    )
+    try:
+        if args.mode == "single-scan":
+            orch.ledger.state["bot_status"] = "MONITOR_5_STAGE_SCAN"
+            orch.run_five_stage_cycle(allow_new_entries=args.allow_entry_in_scan)
+            orch.ledger.state["bot_status"] = (
+                f"HOLDING ({orch.ledger.state['open_position']['contract_symbol']})"
+                if orch.ledger.state.get("open_position")
+                else "READY_WAITING_NEXT_NSE_OPEN (09:00 IST)"
+            )
+            orch.publish_state(force_git_push=args.git_push)
+        else:
+            orch.run_market_session_loop(until_ist_hhmm=args.until_ist)
+    finally:
+        orch.shutdown()
+
+
+if __name__ == "__main__":
+    main()

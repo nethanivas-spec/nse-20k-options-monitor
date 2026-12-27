@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+data/ledger.local.json
+nse-bse-mcp/node_modules/
+nse-bse-mcp/downloads/
+downloads/
+*.log

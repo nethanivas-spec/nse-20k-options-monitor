@@ -1,0 +1,13 @@
+requests>=2.31.0
+numpy>=1.26.4,<2.2.0
+pandas>=2.2.2
+scikit-learn>=1.4.2
+lightgbm>=4.3.0
+yfinance>=0.2.40
+cryptography>=42.0.0
+pytz>=2024.1
+transformers>=4.44.0
+torch>=2.2.0
+accelerate>=0.30.0
+fastapi>=0.111.0
+uvicorn>=0.30.0

@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>₹20,000 NSE Options AI Strategy Monitor • Private Read-Only Desk</title>
+  <style>
+    :root {
+      --bg: #0a0e14;
+      --panel: #121822;
+      --panel-2: #182130;
+      --border: #232f42;
+      --text: #eef3f9;
+      --muted: #8b9bb2;
+      --groww-green: #00d09c;
+      --groww-green-dim: rgba(0, 208, 156, 0.14);
+      --groww-red: #eb5b3c;
+      --groww-red-dim: rgba(235, 91, 60, 0.15);
+      --amber: #f5b041;
+      --amber-dim: rgba(245, 176, 65, 0.15);
+      --blue: #5c7cfa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      min-height: 100vh;
+    }
+    .mono { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace; }
+
+    /* Lock Screen */
+    #lock-screen {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(circle at top, rgba(0,208,156,0.12), transparent 55%), var(--bg);
+    }
+    .vault-card {
+      width: 100%;
+      max-width: 445px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 32px 28px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.58);
+    }
+    .vault-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--groww-green);
+      background: var(--groww-green-dim);
+      padding: 5px 11px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+    .vault-card h1 { font-size: 21px; font-weight: 700; margin-bottom: 8px; }
+    .vault-card p { font-size: 13.5px; color: var(--muted); margin-bottom: 22px; }
+    .input-field {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 13px 14px;
+      border-radius: 10px;
+      font-size: 15px;
+      outline: none;
+    }
+    .input-field:focus { border-color: var(--groww-green); }
+    .remember-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 13px 0 18px;
+      font-size: 12.5px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .btn-primary {
+      width: 100%;
+      background: var(--groww-green);
+      color: #041b14;
+      font-weight: 700;
+      font-size: 14.5px;
+      border: none;
+      border-radius: 10px;
+      padding: 13px;
+      cursor: pointer;
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .err-msg { margin-top: 13px; font-size: 12.5px; color: var(--groww-red); min-height: 18px; }
+
+    /* Dashboard */
+    #dashboard { display: none; max-width: 1400px; margin: 0 auto; padding: 18px 20px 48px; }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      margin-bottom: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .brand-dot {
+      width: 11px; height: 11px; border-radius: 50%;
+      background: var(--groww-green);
+      box-shadow: 0 0 12px var(--groww-green);
+    }
+    .brand-title { font-weight: 700; font-size: 16px; }
+    .readonly-pill {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(92, 124, 250, 0.16);
+      color: #a5b8ff;
+      border: 1px solid rgba(92, 124, 250, 0.35);
+    }
+    .top-controls { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
+    .btn-small {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn-small:hover { border-color: var(--muted); }
+
+    /* 5-Stage Pipeline Tracker */
+    .pipeline-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 1080px) { .pipeline-grid { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 640px) { .pipeline-grid { grid-template-columns: 1fr; } }
+    .stage-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 13px;
+    }
+    .stage-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .stage-badge {
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      background: var(--panel-2);
+      color: var(--text);
+    }
+    .st-PASS, .st-APPROVED, .st-EXECUTED_BUY, .st-EXECUTED_SELL, .st-HOLD_OK {
+      background: var(--groww-green-dim); color: var(--groww-green);
+    }
+    .st-FAIL, .st-VETO, .st-EXIT_SIGNAL {
+      background: var(--groww-red-dim); color: var(--groww-red);
+    }
+    .st-WAIT, .st-WAIT_CASH_SAFE, .st-OBSERVE_ONLY, .st-ACTIVE_HOLD, .st-HOLDING {
+      background: var(--amber-dim); color: var(--amber);
+    }
+    .stage-desc { font-size: 11.8px; color: var(--text); opacity: 0.92; }
+
+    /* Market Strip */
+    .market-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .strip-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 14px;
+    }
+    .strip-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .strip-val { font-size: 14.5px; font-weight: 700; margin-top: 3px; }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 17px;
+    }
+    .kpi-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .kpi-main { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .pos { color: var(--groww-green); }
+    .neg { color: var(--groww-red); }
+    .warn { color: var(--amber); }
+
+    .verdict-bar {
+      background: linear-gradient(90deg, rgba(0,208,156,0.12), rgba(92,124,250,0.10));
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 16px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
+    .section-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    /* Theta Decay Alert Box */
+    .theta-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--amber);
+      border-radius: 10px;
+      padding: 12px;
+      margin-top: 12px;
+      font-size: 12px;
+    }
+    .theta-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin: 8px 0;
+    }
+    .theta-stat { background: var(--panel); padding: 7px 9px; border-radius: 7px; }
+    .theta-stat-lbl { font-size: 10.5px; color: var(--muted); }
+    .theta-stat-val { font-size: 13px; font-weight: 700; margin-top: 2px; }
+
+    /* Gauge */
+    .gauge-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      margin-top: 10px;
+    }
+    .gauge-track {
+      position: relative;
+      height: 9px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(235,91,60,0.5) 0%, rgba(245,176,65,0.35) 36%, rgba(0,208,156,0.6) 100%);
+      margin: 9px 0 7px;
+    }
+    .gauge-marker {
+      position: absolute;
+      top: -4.5px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #fff;
+      border: 3px solid var(--groww-green);
+      transform: translateX(-50%);
+    }
+    .gauge-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th {
+      text-align: left;
+      padding: 8px 9px;
+      color: var(--muted);
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 8.5px 9px;
+      border-bottom: 1px solid rgba(35,47,66,0.55);
+      white-space: nowrap;
+    }
+    tr.atm-row { background: rgba(0, 208, 156, 0.08); }
+    .strike-cell {
+      text-align: center;
+      font-weight: 800;
+      background: var(--panel-2);
+      color: var(--amber);
+    }
+    .prob-bar {
+      display: inline-block;
+      width: 50px;
+      height: 6px;
+      background: var(--bg);
+      border-radius: 99px;
+      overflow: hidden;
+      vertical-align: middle;
+      margin-right: 5px;
+    }
+    .prob-fill { height: 100%; background: var(--groww-green); }
+
+    /* Thought Stream */
+    .stream-list {
+      max-height: 350px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .thought-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 12px;
+    }
+    .thought-meta {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .tag-pill {
+      padding: 1px 7px;
+      border-radius: 5px;
+      font-weight: 700;
+      font-size: 10px;
+      background: var(--panel-2);
+      color: var(--text);
+    }
+    .tag-TRADE { background: var(--groww-green-dim); color: var(--groww-green); }
+    .tag-WARN { background: var(--groww-red-dim); color: var(--groww-red); }
+    svg.chart-svg { width: 100%; height: 220px; display: block; }
+  </style>
+</head>
+<body>
+
+  <!-- AES-256-GCM PASSCODE GATE -->
+  <div id="lock-screen">
+    <div class="vault-card">
+      <div class="vault-badge">🔒 AES-256-GCM NSE Options Monitor</div>
+      <h1>₹20,000 NSE Options AI Strategy Desk</h1>
+      <p>Read-only live monitor • Zero demat connected • 5-Stage NSE Pipeline (`Pull &amp; Verify → Research → News Cross-Check → Fees &amp; Theta Decay → Action`). Enter passcode to decrypt locally.</p>
+      <form id="unlock-form">
+        <input
+          id="passcode-input"
+          class="input-field mono"
+          type="password"
+          placeholder="Enter MONITOR_PASSCODE..."
+          autocomplete="current-password"
+          required
+        />
+        <label class="remember-row">
+          <input type="checkbox" id="remember-device" />
+          Remember passcode on this private device
+        </label>
+        <button type="submit" class="btn-primary">Decrypt &amp; Open Options Monitor</button>
+        <div id="unlock-error" class="err-msg"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- READ-ONLY OPTIONS MONITOR DASHBOARD -->
+  <div id="dashboard">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <div class="brand-title">₹20,000 NSE Options 1-Week Strategy Monitor (NIFTY 50 F&amp;O)</div>
+          <div style="font-size:11.5px;color:var(--muted)" id="sub-updated">Syncing encrypted state...</div>
+        </div>
+        <span class="readonly-pill">👁️ MONITOR ONLY • NSE FOCUS • THETA DECAY GUARD</span>
+      </div>
+      <div class="top-controls">
+        <span id="countdown-lbl" class="mono">Auto-sync: 20s</span>
+        <button class="btn-small" id="btn-refresh">↻ Sync Now</button>
+        <button class="btn-small" id="btn-lock">🔒 Lock</button>
+      </div>
+    </div>
+
+    <!-- 5-STAGE WORKFLOW TRACKER -->
+    <div class="pipeline-grid">
+      <div class="stage-card">
+        <div class="stage-head"><span>1. Pull &amp; Verify</span><span class="stage-badge" id="p1-st">—</span></div>
+        <div class="stage-desc" id="p1-txt">—</div>
+      </div>
+      <div class="stage-card">
+        <div class="stage-head"><span>2. Research &amp; Analyze</span><span class="stage-badge" id="p2-st">—</span></div>
+        <div class="stage-desc" id="p2-txt">—</div>
+      </div>
+      <div class="stage-card">
+        <div class="stage-head"><span>3. News Cross-Check</span><span class="stage-badge" id="p3-st">—</span></div>
+        <div class="stage-desc" id="p3-txt">—</div>
+      </div>
+      <div class="stage-card">
+        <div class="stage-head"><span>4. Fees &amp; Theta Eval</span><span class="stage-badge" id="p4-st">—</span></div>
+        <div class="stage-desc" id="p4-txt">—</div>
+      </div>
+      <div class="stage-card">
+        <div class="stage-head"><span>5. Action</span><span class="stage-badge" id="p5-st">—</span></div>
+        <div class="stage-desc" id="p5-txt">—</div>
+      </div>
+    </div>
+
+    <!-- NSE NIFTY 50 & OPTION CHAIN METRICS STRIP -->
+    <div class="market-strip">
+      <div class="strip-item">
+        <div class="strip-label">Bot State</div>
+        <div class="strip-val mono" id="st-bot" style="font-size:12.5px">—</div>
+      </div>
+      <div class="strip-item">
+        <div class="strip-label">NIFTY 50 Spot / VWAP</div>
+        <div class="strip-val mono" id="st-nifty">—</div>
+      </div>
+      <div class="strip-item">
+        <div class="strip-label">India VIX &amp; Active Expiry</div>
+        <div class="strip-val mono" id="st-expiry" style="font-size:13px">—</div>
+      </div>
+      <div class="strip-item">
+        <div class="strip-label">PCR • Max Pain • OI Range</div>
+        <div class="strip-val mono" id="st-oistats" style="font-size:12.5px">—</div>
+      </div>
+      <div class="strip-item">
+        <div class="strip-label">Directional Bias &amp; AI Stack</div>
+        <div class="strip-val" id="st-regime" style="font-size:12px;color:var(--groww-green)">—</div>
+      </div>
+    </div>
+
+    <!-- Verdict Banner -->
+    <div class="verdict-bar">
+      <div><strong>Strategy Verdict:</strong> <span id="st-verdict">—</span></div>
+      <div class="mono" style="font-size:12px;color:var(--muted)" id="st-session-pill">Session Day 0 / 5</div>
+    </div>
+
+    <!-- Hero ₹20,000 KPIs -->
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-title">Current Net Equity (After BUY &amp; SELL Charges)</div>
+        <div class="kpi-main mono" id="kpi-net-eq">₹20,000.00</div>
+        <div class="kpi-sub mono" id="kpi-net-ret">₹0.00 (0.00%) vs ₹20,000.00 principal</div>
+      </div>
+      <div class="card">
+        <div class="kpi-title">Gross Options P&amp;L (Before Market Charges)</div>
+        <div class="kpi-main mono" id="kpi-gross-pnl">₹0.00</div>
+        <div class="kpi-sub mono" id="kpi-cash">Available Cash: ₹20,000.00</div>
+      </div>
+      <div class="card">
+        <div class="kpi-title">Market Charges Deducted (BUY + SELL)</div>
+        <div class="kpi-main mono warn" id="kpi-fees">₹0.00</div>
+        <div class="kpi-sub mono" id="kpi-fees-split">BUY Charges: ₹0.00 • SELL Charges: ₹0.00</div>
+      </div>
+      <div class="card">
+        <div class="kpi-title">Win Rate &amp; Closed Option Trades</div>
+        <div class="kpi-main mono" id="kpi-winrate">0.0%</div>
+        <div class="kpi-sub" id="kpi-trades-sub">0 Wins / 0 Losses (0 total trades)</div>
+      </div>
+    </div>
+
+    <!-- Equity Curve + Active Option Holding & Live Theta Decay Check -->
+    <div class="two-col">
+      <div class="card">
+        <div class="section-title">
+          <span>₹20,000 Principal Equity Curve (Net vs Pre-Fee Gross)</span>
+          <span style="font-size:11.5px;color:var(--muted)">Solid = Net • Dashed = Gross</span>
+        </div>
+        <svg id="equity-svg" class="chart-svg" viewBox="0 0 680 220" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="card">
+        <div class="section-title">
+          <span>Held Option Position &amp; Live Theta Decay Audit</span>
+          <span class="mono" style="font-size:11.5px;color:var(--muted)" id="pos-badge">FLAT • ₹0 THETA EXPOSURE</span>
+        </div>
+        <div id="pos-container"></div>
+      </div>
+    </div>
+
+    <!-- Ranked NSE Option Candidates (with Fees & Theta) + Live NSE Option Chain Window -->
+    <div class="two-col">
+      <div class="card">
+        <div class="section-title">
+          <span>Ranked Affordable NSE Option Strikes (≤ ₹20K Principal)</span>
+          <span style="font-size:11.5px;color:var(--muted)" id="src-badge">nse-bse-mcp</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Contract</th>
+                <th>LTP (Qty)</th>
+                <th>Outlay</th>
+                <th>BUY+SELL Fee</th>
+                <th>Delta</th>
+                <th>Theta Decay</th>
+                <th>Extrinsic</th>
+                <th>Score</th>
+              </tr>
+            </thead>
+            <tbody id="candidates-tbody">
+              <tr><td colspan="8" style="color:var(--muted)">Waiting for Stage-2 Option Chain analysis...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">
+          <span>Live NSE NIFTY Option Chain Window (ATM ±5 Strikes)</span>
+          <span class="mono" style="font-size:11px;color:var(--muted)" id="chain-exp-lbl">CALLS (CE) | STRIKE | PUTS (PE)</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>CE OI</th>
+                <th>CE IV</th>
+                <th>CE LTP</th>
+                <th style="text-align:center">STRIKE</th>
+                <th>PE LTP</th>
+                <th>PE IV</th>
+                <th>PE OI</th>
+              </tr>
+            </thead>
+            <tbody id="chain-tbody">
+              <tr><td colspan="7" style="color:var(--muted)">Waiting for NSE Option Chain pull...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live AI / ML Thought Stream & 5-Day Scorecard -->
+    <div class="two-col">
+      <div class="card">
+        <div class="section-title">
+          <span>5-Session Daily Scorecard (₹20,000 Locked Principal)</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Day</th>
+                <th>Date</th>
+                <th>Start</th>
+                <th>W/L</th>
+                <th>Gross</th>
+                <th>BUY+SELL Fee</th>
+                <th>Net P&amp;L</th>
+                <th>End Equity</th>
+              </tr>
+            </thead>
+            <tbody id="daily-tbody">
+              <tr><td colspan="8" style="color:var(--muted)">No sessions recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">
+          <span>Live 5-Stage Pipeline &amp; Decay Log Stream</span>
+          <span style="font-size:11px;color:var(--muted)">IST Timestamps</span>
+        </div>
+        <div class="stream-list" id="thought-list"></div>
+      </div>
+    </div>
+
+    <!-- Closed Option Trades Full Audit Table -->
+    <div class="card">
+      <div class="section-title"><span>Executed NSE Option Trades • Itemized BUY Charge, SELL Charge &amp; Theta Decay Audit</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Option Contract</th>
+              <th>Qty (Lots)</th>
+              <th>Entry</th>
+              <th>Exit</th>
+              <th>Gross P&amp;L</th>
+              <th>BUY Charge</th>
+              <th>SELL Charge</th>
+              <th>Theta Bled</th>
+              <th>NET P&amp;L</th>
+              <th>Action / Trigger</th>
+            </tr>
+          </thead>
+          <tbody id="trades-tbody">
+            <tr><td colspan="11" style="color:var(--muted)">No executed option trades yet — waiting for 5-stage pipeline approval.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let activePasscode = sessionStorage.getItem("monitor_passcode") || localStorage.getItem("monitor_passcode") || "";
+    let timerSec = 20;
+    let pollHandle = null;
+
+    function b64ToBytes(b64) {
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return arr;
+    }
+
+    async function decryptEnvelope(envelope, passcode) {
+      const enc = new TextEncoder();
+      const salt = b64ToBytes(envelope.salt);
+      const iv = b64ToBytes(envelope.iv);
+      const ct = b64ToBytes(envelope.ct);
+      const iter = envelope.iter || 200000;
+
+      const baseKey = await crypto.subtle.importKey("raw", enc.encode(passcode), { name: "PBKDF2" }, false, ["deriveKey"]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: iter, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+      );
+      const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }
+
+    function fmtInr(v, signed = false) {
+      const n = Number(v || 0);
+      const sign = n > 0 && signed ? "+" : n < 0 ? "-" : "";
+      return sign + "₹" + Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function setStage(idx, obj) {
+      const st = (obj && obj.status) || "PENDING";
+      const el = document.getElementById(`p${idx}-st`);
+      el.textContent = st;
+      el.className = `stage-badge st-${st}`;
+      document.getElementById(`p${idx}-txt`).textContent = (obj && obj.summary) || "—";
+    }
+
+    function renderEquityChart(curve, initCap) {
+      const svg = document.getElementById("equity-svg");
+      const pts = Array.isArray(curve) && curve.length ? curve : [{ net_equity: initCap, gross_equity: initCap }];
+      const w = 680, h = 220, padX = 56, padY = 22;
+      const vals = [initCap];
+      pts.forEach(p => { vals.push(Number(p.net_equity || initCap), Number(p.gross_equity || initCap)); });
+      let minV = Math.min(...vals) - 80;
+      let maxV = Math.max(...vals) + 80;
+      if (maxV - minV < 250) { minV -= 125; maxV += 125; }
+
+      const xAt = i => pts.length === 1 ? w / 2 : padX + (i / (pts.length - 1)) * (w - padX - 16);
+      const yAt = v => padY + ((maxV - v) / (maxV - minV)) * (h - 2 * padY);
+
+      const baseY = yAt(initCap);
+      const netPath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(p.net_equity).toFixed(1)}`).join(" ");
+      const grossPath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(p.gross_equity).toFixed(1)}`).join(" ");
+      const lastNet = Number(pts[pts.length - 1].net_equity || initCap);
+      const lineColor = lastNet >= initCap ? "#00d09c" : "#eb5b3c";
+
+      svg.innerHTML = `
+        <line x1="${padX}" y1="${baseY.toFixed(1)}" x2="${w-16}" y2="${baseY.toFixed(1)}" stroke="#394b63" stroke-dasharray="4 4" stroke-width="1.2"/>
+        <text x="4" y="${(baseY+4).toFixed(1)}" fill="#8b9bb2" font-size="10" font-family="monospace">₹${initCap.toLocaleString("en-IN")}</text>
+        <text x="4" y="${padY+4}" fill="#8b9bb2" font-size="9.5" font-family="monospace">₹${maxV.toFixed(0)}</text>
+        <text x="4" y="${h-padY}" fill="#8b9bb2" font-size="9.5" font-family="monospace">₹${minV.toFixed(0)}</text>
+        ${pts.length > 1 ? `<path d="${grossPath}" fill="none" stroke="#8b9bb2" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.65"/>` : ""}
+        ${pts.length > 1 ? `<path d="${netPath}" fill="none" stroke="${lineColor}" stroke-width="2.6"/>` : ""}
+        <circle cx="${xAt(pts.length-1).toFixed(1)}" cy="${yAt(lastNet).toFixed(1)}" r="4.5" fill="${lineColor}" />
+      `;
+    }
+
+    function renderState(data) {
+      const c = data.computed || {};
+      const m = data.market_snapshot || {};
+      const ps = data.pipeline_stages || {};
+      const initCap = Number(data.initial_capital || 20000);
+
+      document.getElementById("sub-updated").textContent =
+        `Last encrypted snapshot: ${data.last_updated_ist || "—"} • Locked Principal: ${fmtInr(initCap)}`;
+
+      setStage(1, ps.stage_1_pull_verify);
+      setStage(2, ps.stage_2_research_analyze);
+      setStage(3, ps.stage_3_news_crosscheck);
+      setStage(4, ps.stage_4_evaluation);
+      setStage(5, ps.stage_5_action);
+
+      document.getElementById("st-bot").textContent = data.bot_status || "IDLE";
+      const nChg = Number(m.nifty_change_pct || 0);
+      document.getElementById("st-nifty").innerHTML = m.nifty50
+        ? `${Number(m.nifty50).toLocaleString("en-IN")} <span class="${nChg >= 0 ? "pos" : "neg"}">(${nChg >= 0 ? "+" : ""}${nChg.toFixed(2)}%)</span><div style="font-size:11px;color:var(--muted)">VWAP: ${m.nifty_vwap ? Number(m.nifty_vwap).toLocaleString("en-IN") : "—"}</div>`
+        : "—";
+
+      document.getElementById("st-expiry").innerHTML =
+        `VIX ${m.india_vix ?? "—"} • Exp ${esc(m.nearest_expiry || "—")}<div style="font-size:11px;color:var(--muted)">NSE Lot Size: ${m.nifty_lot_size || 65} units</div>`;
+
+      document.getElementById("st-oistats").innerHTML =
+        `PCR ${m.nifty_pcr ?? "—"} • MaxPain ${m.max_pain ?? "—"}<div style="font-size:11px;color:var(--muted)">Support ${m.put_oi_floor ?? "—"} PE / Wall ${m.call_oi_wall ?? "—"} CE</div>`;
+
+      document.getElementById("st-regime").innerHTML =
+        `<strong>${esc(m.regime || "NEUTRAL")}</strong><div style="font-size:11px;color:var(--muted)">${esc(data.ai_stack_active || "")}</div>`;
+
+      document.getElementById("src-badge").textContent = m.data_source || "nse-bse-mcp";
+      document.getElementById("st-verdict").textContent = c.strategy_verdict || "Observing";
+      document.getElementById("st-session-pill").textContent = `Session Day ${c.session_day || 0} / ${c.max_sessions || 5}`;
+
+      const netEq = Number(c.current_net_equity ?? data.cash_balance ?? initCap);
+      const netRet = Number(c.net_return_inr ?? 0);
+      const netPct = Number(c.net_return_pct ?? 0);
+      const elNet = document.getElementById("kpi-net-eq");
+      elNet.textContent = fmtInr(netEq);
+      elNet.className = "kpi-main mono " + (netRet > 0 ? "pos" : netRet < 0 ? "neg" : "");
+      document.getElementById("kpi-net-ret").innerHTML =
+        `<span class="${netRet >= 0 ? "pos" : "neg"}">${fmtInr(netRet, true)} (${netRet >= 0 ? "+" : ""}${netPct.toFixed(2)}%)</span> vs ${fmtInr(initCap)} principal`;
+
+      const grossPnl = Number(c.gross_return_inr ?? data.total_gross_pnl ?? 0);
+      const elGross = document.getElementById("kpi-gross-pnl");
+      elGross.textContent = fmtInr(grossPnl, true);
+      elGross.className = "kpi-main mono " + (grossPnl > 0 ? "pos" : grossPnl < 0 ? "neg" : "");
+      document.getElementById("kpi-cash").textContent = `Available Cash: ${fmtInr(data.cash_balance)}`;
+
+      document.getElementById("kpi-fees").textContent = fmtInr(data.total_charges_paid || 0);
+      document.getElementById("kpi-fees-split").textContent =
+        `BUY Paid: ${fmtInr(data.total_buy_charges_paid || 0)} • SELL Paid: ${fmtInr(data.total_sell_charges_paid || 0)}`;
+
+      document.getElementById("kpi-winrate").textContent = `${Number(c.win_rate_pct || 0).toFixed(1)}%`;
+      document.getElementById("kpi-trades-sub").textContent =
+        `${c.wins || 0} Wins / ${c.losses || 0} Losses (${c.total_trades || 0} closed option trades)`;
+
+      renderEquityChart(data.equity_curve || [], initCap);
+
+      // Held Option Position & Live Theta Decay Audit
+      const pos = data.open_position;
+      const posBox = document.getElementById("pos-container");
+      const posBadge = document.getElementById("pos-badge");
+      if (!pos) {
+        posBadge.textContent = "FLAT • ₹0 THETA DECAY EXPOSURE";
+        posBadge.style.color = "var(--muted)";
+        posBox.innerHTML = `
+          <div style="padding:16px 4px;color:var(--muted);font-size:12.8px">
+            <div style="font-weight:700;color:var(--text);margin-bottom:6px">No Option Currently Held — Zero Time Decay Bleeding</div>
+            Principal (${fmtInr(data.cash_balance)}) is parked in cash while the 5-stage pipeline monitors NIFTY 50 &amp; NSE Option Chain. Because long options lose <strong>Theta (time value)</strong> every hour, the engine enters only when LightGBM + PCR/OI + FinBERT align and |Delta| ≥ 0.40 outpaces hourly decay and BUY+SELL charges.
+          </div>`;
+      } else {
+        const ds = pos.decay_status || {};
+        const dp = ds.profile || {};
+        posBadge.textContent = `HOLDING • ${pos.lots} LOT (${pos.qty} QTY)`;
+        posBadge.style.color = "var(--groww-green)";
+        const sl = Number(pos.stop_loss_premium), tg = Number(pos.target_premium), ltp = Number(pos.last_premium);
+        const pct = Math.max(0, Math.min(100, ((ltp - sl) / Math.max(0.01, tg - sl)) * 100));
+        const uNet = Number(pos.unrealized_net_pnl || 0);
+        posBox.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+            <div>
+              <span style="font-size:17px;font-weight:800">${esc(pos.contract_symbol)}</span>
+              <span class="mono" style="font-size:11.5px;color:var(--muted);margin-left:6px">${pos.qty}u @ ₹${Number(pos.entry_premium).toFixed(2)}</span>
+            </div>
+            <div class="mono ${uNet >= 0 ? "pos" : "neg"}" style="font-size:16px;font-weight:800">
+              Net ${fmtInr(uNet, true)} (${uNet >= 0 ? "+" : ""}${Number(pos.unrealized_net_pct || 0).toFixed(2)}%)
+            </div>
+          </div>
+          <div class="mono" style="font-size:11.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:12px">
+            <span>Live Prem: <strong style="color:var(--text)">₹${ltp.toFixed(2)}</strong></span>
+            <span>BUY Charge: <span class="warn">₹${Number(pos.buy_market_charges).toFixed(2)}</span></span>
+            <span>Est. SELL Charge: <span class="warn">₹${Number(pos.projected_sell_charges).toFixed(2)}</span></span>
+          </div>
+          <div class="gauge-box">
+            <div style="font-size:11px;color:var(--muted)">SL ↔ Target ${pos.trailing_activated ? "(🔒 Fee+Profit Trailing SL Active)" : ""}</div>
+            <div class="gauge-track"><div class="gauge-marker" style="left:${pct.toFixed(1)}%"></div></div>
+            <div class="gauge-labels mono">
+              <span class="neg">SL ₹${sl.toFixed(2)}</span>
+              <span>Entry ₹${Number(pos.entry_premium).toFixed(2)}</span>
+              <span class="pos">Target ₹${tg.toFixed(2)}</span>
+            </div>
+          </div>
+          <div class="theta-box">
+            <div style="display:flex;justify-content:space-between;font-weight:700">
+              <span>⏱️ Live Holding Theta Decay Check (${esc(dp.decay_severity || "ACTIVE")})</span>
+              <span class="mono">Held ${ds.held_minutes || 0}m • Bled ~₹${Number(ds.estimated_theta_bled_inr || 0).toFixed(0)}</span>
+            </div>
+            <div class="theta-grid mono">
+              <div class="theta-stat">
+                <div class="theta-stat-lbl">Theta / Day &amp; Hr</div>
+                <div class="theta-stat-val neg">₹${Number(dp.theta_per_lot_day || 0).toFixed(0)}/d (₹${Number(dp.theta_per_lot_hour || 0).toFixed(1)}/h)</div>
+              </div>
+              <div class="theta-stat">
+                <div class="theta-stat-lbl">Extrinsic Time Value</div>
+                <div class="theta-stat-val warn">₹${Number(dp.extrinsic_lot_inr || 0).toFixed(0)} (${dp.extrinsic_pct_of_premium || 0}%)</div>
+              </div>
+              <div class="theta-stat">
+                <div class="theta-stat-lbl">Delta • IV • Overnight</div>
+                <div class="theta-stat-val">Δ ${Number(dp.delta || 0).toFixed(2)} • ${dp.iv_pct || 0}% • -₹${Number(dp.overnight_decay_est_inr || 0).toFixed(0)}</div>
+              </div>
+            </div>
+            <div style="color:var(--muted);font-size:11.3px">${esc(dp.decay_advisory || "")}</div>
+          </div>
+        `;
+      }
+
+      // Ranked Option Candidates
+      const cands = data.latest_candidates || [];
+      const cTbody = document.getElementById("candidates-tbody");
+      if (!cands.length) {
+        cTbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted)">No affordable NSE option candidates ranked yet.</td></tr>`;
+      } else {
+        cTbody.innerHTML = cands.map(item => {
+          const wp = Number(item.ml_win_prob || 0) * 100;
+          return `<tr class="mono">
+            <td><strong>${esc(item.contract)}</strong></td>
+            <td>₹${Number(item.ltp).toFixed(2)} (${item.qty}u)</td>
+            <td>₹${Number(item.capital_required).toLocaleString("en-IN")}</td>
+            <td class="warn">₹${Number(item.roundtrip_charges).toFixed(2)}</td>
+            <td>${Number(item.delta).toFixed(2)}</td>
+            <td class="neg">₹${Number(item.theta_lot_day).toFixed(0)}/d (₹${Number(item.theta_lot_hour).toFixed(1)}/h)</td>
+            <td>${Number(item.extrinsic_pct).toFixed(0)}%</td>
+            <td><span class="prob-bar"><div class="prob-fill" style="width:${Math.min(100, wp)}%"></div></span>${wp.toFixed(1)}%</td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Live Option Chain Window
+      const chainRows = data.option_chain_window || [];
+      const chTbody = document.getElementById("chain-tbody");
+      const atm = Number(m.atm_strike || 0);
+      if (m.nearest_expiry) {
+        document.getElementById("chain-exp-lbl").textContent = `Expiry: ${m.nearest_expiry} (ATM ${atm})`;
+      }
+      if (!chainRows.length) {
+        chTbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted)">No option chain window loaded yet.</td></tr>`;
+      } else {
+        chTbody.innerHTML = chainRows.map(r => {
+          const isAtm = Math.abs(Number(r.strike) - atm) < 1;
+          return `<tr class="mono ${isAtm ? "atm-row" : ""}">
+            <td>${Number(r.ce_oi || 0).toLocaleString("en-IN")}</td>
+            <td>${Number(r.ce_iv || 0).toFixed(1)}%</td>
+            <td class="pos">₹${Number(r.ce_ltp || 0).toFixed(2)}</td>
+            <td class="strike-cell">${Number(r.strike).toFixed(0)}${isAtm ? " ATM" : ""}</td>
+            <td class="neg">₹${Number(r.pe_ltp || 0).toFixed(2)}</td>
+            <td>${Number(r.pe_iv || 0).toFixed(1)}%</td>
+            <td>${Number(r.pe_oi || 0).toLocaleString("en-IN")}</td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Daily Scorecard
+      const cards = Object.values(data.daily_scorecard || {}).sort((a, b) => a.session_number - b.session_number);
+      const dTbody = document.getElementById("daily-tbody");
+      if (cards.length) {
+        dTbody.innerHTML = cards.map(d => {
+          const np = Number(d.net_pnl || 0);
+          return `<tr class="mono">
+            <td>D${d.session_number}/5</td>
+            <td>${esc(d.date)}</td>
+            <td>${fmtInr(d.start_equity)}</td>
+            <td>${d.wins}W/${d.losses}L</td>
+            <td class="${d.gross_pnl >= 0 ? "pos" : "neg"}">${fmtInr(d.gross_pnl, true)}</td>
+            <td class="warn">${fmtInr(d.charges)}</td>
+            <td class="${np >= 0 ? "pos" : "neg"}"><strong>${fmtInr(np, true)}</strong></td>
+            <td><strong>${fmtInr(d.end_equity)}</strong></td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Thought Stream
+      const thoughts = data.thought_stream || [];
+      document.getElementById("thought-list").innerHTML = thoughts.slice(0, 40).map(t => `
+        <div class="thought-item">
+          <div class="thought-meta">
+            <span class="tag-pill tag-${esc(t.level)}">${esc(t.tag)}</span>
+            <span class="mono">${esc(t.time_ist)}</span>
+          </div>
+          <div>${esc(t.message)}</div>
+        </div>
+      `).join("");
+
+      // Closed Trades Audit
+      const trades = data.closed_trades || [];
+      const tTbody = document.getElementById("trades-tbody");
+      if (trades.length) {
+        tTbody.innerHTML = trades.map(t => {
+          const np = Number(t.net_pnl || 0);
+          return `<tr class="mono">
+            <td>${esc(t.trade_id)}</td>
+            <td><strong>${esc(t.contract_symbol || t.symbol)}</strong></td>
+            <td>${t.qty} (${t.lots || 1}L)</td>
+            <td>₹${Number(t.entry_premium ?? t.entry_price).toFixed(2)}</td>
+            <td>₹${Number(t.exit_premium ?? t.exit_price).toFixed(2)}</td>
+            <td class="${t.gross_pnl >= 0 ? "pos" : "neg"}">${fmtInr(t.gross_pnl, true)}</td>
+            <td class="warn">₹${Number(t.buy_market_charges ?? 0).toFixed(2)}</td>
+            <td class="warn">₹${Number(t.sell_market_charges ?? 0).toFixed(2)}</td>
+            <td class="neg">~₹${Number(t.theta_bled_inr ?? 0).toFixed(0)}</td>
+            <td class="${np >= 0 ? "pos" : "neg"}"><strong>${fmtInr(np, true)} (${np >= 0 ? "+" : ""}${Number(t.net_return_pct).toFixed(2)}%)</strong></td>
+            <td>${esc(t.exit_reason)}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+
+    async function fetchAndDecrypt(passcode) {
+      const resp = await fetch(`./encrypted_state.json?t=${Date.now()}`, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`Encrypted state file not ready yet (HTTP ${resp.status}).`);
+      const envelope = await resp.json();
+      return await decryptEnvelope(envelope, passcode);
+    }
+
+    async function unlockWithPasscode(passcode, rememberDevice) {
+      const errEl = document.getElementById("unlock-error");
+      errEl.textContent = "Decrypting AES-256-GCM NSE Options ledger...";
+      try {
+        const state = await fetchAndDecrypt(passcode);
+        activePasscode = passcode;
+        sessionStorage.setItem("monitor_passcode", passcode);
+        if (rememberDevice) localStorage.setItem("monitor_passcode", passcode);
+        errEl.textContent = "";
+        document.getElementById("lock-screen").style.display = "none";
+        document.getElementById("dashboard").style.display = "block";
+        renderState(state);
+        startAutoPoll();
+      } catch (err) {
+        errEl.textContent = "Invalid passcode or encrypted_state.json not generated yet.";
+        sessionStorage.removeItem("monitor_passcode");
+      }
+    }
+
+    function startAutoPoll() {
+      if (pollHandle) clearInterval(pollHandle);
+      timerSec = 20;
+      pollHandle = setInterval(async () => {
+        timerSec--;
+        document.getElementById("countdown-lbl").textContent = `Auto-sync: ${timerSec}s`;
+        if (timerSec <= 0) {
+          timerSec = 20;
+          try {
+            const state = await fetchAndDecrypt(activePasscode);
+            renderState(state);
+          } catch (_) {}
+        }
+      }, 1000);
+    }
+
+    document.getElementById("unlock-form").addEventListener("submit", e => {
+      e.preventDefault();
+      const pw = document.getElementById("passcode-input").value.trim();
+      const rem = document.getElementById("remember-device").checked;
+      if (pw) unlockWithPasscode(pw, rem);
+    });
+
+    document.getElementById("btn-refresh").addEventListener("click", async () => {
+      timerSec = 20;
+      try {
+        const state = await fetchAndDecrypt(activePasscode);
+        renderState(state);
+      } catch (_) {}
+    });
+
+    document.getElementById("btn-lock").addEventListener("click", () => {
+      if (pollHandle) clearInterval(pollHandle);
+      activePasscode = "";
+      sessionStorage.removeItem("monitor_passcode");
+      localStorage.removeItem("monitor_passcode");
+      document.getElementById("passcode-input").value = "";
+      document.getElementById("dashboard").style.display = "none";
+      document.getElementById("lock-screen").style.display = "flex";
+    });
+
+    if (activePasscode) {
+      unlockWithPasscode(activePasscode, Boolean(localStorage.getItem("monitor_passcode")));
+    }
+  </script>
+</body>
+</html>

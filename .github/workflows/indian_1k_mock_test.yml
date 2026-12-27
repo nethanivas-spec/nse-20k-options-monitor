@@ -1,0 +1,115 @@
+name: ₹20,000 NSE Options 5-Stage AI Mock Test (09:00-15:35 IST)
+
+on:
+  schedule:
+    # 03:30 UTC = 09:00 AM IST, Monday through Friday
+    - cron: '30 3 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (single-scan to initialize webpage now, or session for full NSE market day)'
+        required: true
+        default: 'single-scan'
+        type: choice
+        options:
+          - single-scan
+          - session
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-20k-options-mock-trader
+  cancel-in-progress: false
+
+jobs:
+  morning_session:
+    name: NSE Options Morning Session (09:00 - 12:25 IST)
+    runs-on: ubuntu-latest
+    timeout-minutes: 235
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js 22 (for bshada/nse-bse-mcp)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Cache HuggingFace Models (FinBERT & Qwen2.5)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-v1-finbert-qwen25
+
+      - name: Install Python dependencies & nse-bse-mcp
+        run: |
+          pip install -r requirements.txt
+          npm install -g nse-bse-mcp@0.1.5
+
+      - name: Configure Git bot identity for encrypted state sync
+        run: |
+          git config user.name "nse-options-monitor-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+      - name: Run 5-Stage NSE Options Pipeline (Morning / Single Scan)
+        env:
+          MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
+          TZ: Asia/Kolkata
+        run: |
+          RUN_MODE="${{ github.event.inputs.mode || 'session' }}"
+          python -m src.runner --mode "$RUN_MODE" --until-ist 12:25 --llm-mode auto --git-push
+
+  afternoon_session:
+    name: NSE Options Afternoon & 15:15 Theta Square-Off (12:25 - 15:35 IST)
+    needs: morning_session
+    if: ${{ always() && (github.event_name == 'schedule' || github.event.inputs.mode == 'session') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 225
+    steps:
+      - name: Checkout latest morning encrypted ledger
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js 22 (for bshada/nse-bse-mcp)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Restore HuggingFace Model Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-v1-finbert-qwen25
+
+      - name: Install Python dependencies & nse-bse-mcp
+        run: |
+          pip install -r requirements.txt
+          npm install -g nse-bse-mcp@0.1.5
+
+      - name: Configure Git bot identity
+        run: |
+          git config user.name "nse-options-monitor-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+      - name: Run Afternoon NSE Options Session until 15:34 IST & Auto Turn Off
+        env:
+          MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
+          TZ: Asia/Kolkata
+        run: |
+          python -m src.runner --mode session --until-ist 15:34 --llm-mode auto --git-push
