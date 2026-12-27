@@ -498,35 +498,35 @@ class NseOptionsBrain:
         )
 
         if gemini_key:
-            try:
-                gemini_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
-                resp = requests.post(
-                    url,
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140},
-                    },
-                    timeout=12,
-                )
-                resp.raise_for_status()
-                reply = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-                m = re.search(r"\{[\s\S]*\}", reply)
-                if m:
-                    obj = json.loads(m.group(0))
-                    act = str(obj.get("action", "WAIT")).upper()
-                    sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 22.0))
-                    tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
-                    self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
-                    return {
-                        "action": "BUY" if act == "BUY" else "WAIT",
-                        "candidate": top,
-                        "sl_premium": round(prem * (1.0 - sl_p / 100.0), 2),
-                        "target_premium": round(prem * (1.0 + tg_p / 100.0), 2),
-                        "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Approved option setup.')}",
-                    }
-            except Exception:
-                pass
+            for gemini_model in (os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.0-flash"):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
+                    resp = requests.post(
+                        url,
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140},
+                        },
+                        timeout=12,
+                    )
+                    resp.raise_for_status()
+                    reply = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    m = re.search(r"\{[\s\S]*\}", reply)
+                    if m:
+                        obj = json.loads(m.group(0))
+                        act = str(obj.get("action", "WAIT")).upper()
+                        sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 22.0))
+                        tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
+                        self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
+                        return {
+                            "action": "BUY" if act == "BUY" else "WAIT",
+                            "candidate": top,
+                            "sl_premium": round(prem * (1.0 - sl_p / 100.0), 2),
+                            "target_premium": round(prem * (1.0 + tg_p / 100.0), 2),
+                            "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Approved option setup.')}",
+                        }
+                except Exception:
+                    continue
 
         if self._ensure_qwen():
             try:

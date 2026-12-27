@@ -327,10 +327,12 @@ class GrowwOptionsLedger:
     def current_gross_equity(self) -> float:
         return round(self.current_net_equity() + float(self.state.get("total_charges_paid", 0.0)), 2)
 
-    def max_affordable_lots(self, premium: float, lot_size: int) -> int:
+    def max_affordable_lots(self, premium: float, lot_size: int, sl_pct: float = 0.18) -> int:
         """
-        Determines safe lot count (1 or 2 lots max) within ₹20,000 principal,
-        capping single-trade outlay at 78% of cash (~₹15,600) and reserving BUY+SELL market charges.
+        Determines safe lot count within ₹20,000 principal:
+        1. Caps single-trade outlay at 78% of cash (~₹15,600)
+        2. Caps max Stop-Loss risk (`qty * premium * sl_pct + roundtrip_fees`) <= ₹1,150
+           so a full SL never breaches the -₹1,200 daily loss cap.
         """
         if premium <= 0 or lot_size <= 0:
             return 0
@@ -343,8 +345,9 @@ class GrowwOptionsLedger:
         while lots > 0:
             qty = lots * lot_size
             buy_c = calculate_nse_option_charges(premium, qty, "BUY").total_charges
-            sell_c = calculate_nse_option_charges(premium * 1.3, qty, "SELL").total_charges
-            if (premium * qty) + buy_c + sell_c <= cash:
+            sell_c = calculate_nse_option_charges(premium * (1.0 - sl_pct), qty, "SELL").total_charges
+            max_sl_loss = (premium * qty * sl_pct) + buy_c + sell_c
+            if (premium * qty) + buy_c + sell_c <= cash and max_sl_loss <= 1150.0:
                 return lots
             lots -= 1
         return 0
@@ -372,6 +375,9 @@ class GrowwOptionsLedger:
         qty = int(lots * lot_size)
         if qty <= 0 or premium <= 0:
             return None
+
+        # Realistic 0.5% bid-ask slippage on market BUY fill
+        premium = round(premium * 1.005, 2)
 
         # Exact Market Charges deducted immediately after BUY
         buy_fee = calculate_nse_option_charges(premium, qty, "BUY")
@@ -537,6 +543,9 @@ class GrowwOptionsLedger:
         qty = int(pos["qty"])
         entry_p = float(pos["entry_premium"])
         buy_charges = float(pos["buy_market_charges"])
+
+        # Realistic 0.5% bid-ask slippage on market SELL fill
+        exit_premium = round(max(0.05, exit_premium * 0.995), 2)
 
         # Exact Market Charges deducted immediately after SELL
         sell_fee = calculate_nse_option_charges(exit_premium, qty, "SELL")
