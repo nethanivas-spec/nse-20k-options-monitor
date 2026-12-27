@@ -133,10 +133,12 @@ class NseOptionsBrain:
 
         X = train_df[FEATURE_COLS]
         self.ce_model = lgb.LGBMClassifier(
-            n_estimators=100, max_depth=3, num_leaves=8, learning_rate=0.05, random_state=42, verbose=-1
+            n_estimators=80, max_depth=3, num_leaves=7, min_child_samples=30,
+            reg_alpha=1.0, reg_lambda=2.0, learning_rate=0.04, random_state=42, verbose=-1
         )
         self.pe_model = lgb.LGBMClassifier(
-            n_estimators=100, max_depth=3, num_leaves=8, learning_rate=0.05, random_state=42, verbose=-1
+            n_estimators=80, max_depth=3, num_leaves=7, min_child_samples=30,
+            reg_alpha=1.0, reg_lambda=2.0, learning_rate=0.04, random_state=42, verbose=-1
         )
         if train_df["target_ce"].nunique() == 2:
             self.ce_model.fit(X, train_df["target_ce"])
@@ -231,7 +233,7 @@ class NseOptionsBrain:
                 prem = float(s["ce_ltp"] if opt_type == "CE" else s["pe_ltp"])
                 iv_val = float(s["ce_iv"] if opt_type == "CE" else s["pe_iv"]) or vix
                 oi_val = int(s["ce_oi"] if opt_type == "CE" else s["pe_oi"])
-                if prem < 18.0:  # Skip far-OTM cheap lottery options with 100% rapid decay
+                if prem < 45.0:  # Skip low-premium options where fixed ₹47.20 brokerage+GST eats >1.5%
                     continue
 
                 lots = ledger_max_lots_fn(prem, lot_size)
@@ -515,7 +517,7 @@ class NseOptionsBrain:
                     if m:
                         obj = json.loads(m.group(0))
                         act = str(obj.get("action", "WAIT")).upper()
-                        sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 22.0))
+                        sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 18.0))
                         tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
                         self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
                         return {
@@ -527,6 +529,12 @@ class NseOptionsBrain:
                         }
                 except Exception:
                     continue
+            # Fail-closed on CPU if Gemini API is configured but unreachable (avoid OOM loading local Qwen on CI)
+            return {
+                "action": "WAIT",
+                "candidate": top,
+                "reason": "EVALUATION HOLD (Fail-Closed): Gemini API unreachable; skipping trade rather than loading heavy local LLM on CPU.",
+            }
 
         if self._ensure_qwen():
             try:
