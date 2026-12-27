@@ -63,6 +63,7 @@ jobs:
       - name: Run 5-Stage NSE Options Pipeline (Morning / Single Scan)
         env:
           MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TZ: Asia/Kolkata
         run: |
           RUN_MODE="${{ github.event.inputs.mode || 'session' }}"
@@ -110,6 +111,7 @@ jobs:
       - name: Run Afternoon NSE Options Session until 15:34 IST & Auto Turn Off
         env:
           MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TZ: Asia/Kolkata
         run: |
           python -m src.runner --mode session --until-ist 15:34 --llm-mode auto --git-push

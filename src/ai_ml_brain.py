@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import requests
 
 from .groww_broker import calculate_nse_option_charges, estimate_option_roundtrip_charges
 from .theta_decay import analyze_option_decay
@@ -482,22 +483,55 @@ class NseOptionsBrain:
                 ),
             }
 
-        # Stage 4 LLM Review (`Qwen2.5`)
+        # Stage 4 LLM Review (Gemini API if GEMINI_API_KEY is set -> else local Qwen2.5)
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        prompt = (
+            "You are an NSE F&O Options Risk Evaluator managing ₹20,000 principal (Long Options only).\n"
+            f"Contract: {contract} | Lot: {top['lots']}x{top['lot_size']}={qty} qty | Premium: ₹{prem:.2f} (Outlay ₹{top['capital_required']:,.2f} / Cash ₹{cash_balance:,.2f})\n"
+            f"Stage 2 Research: {research['summary']} | Composite WinProb: {win_prob*100:.1f}%\n"
+            f"Stage 3 News Cross-Check (FinBERT): {news_check['summary']}\n"
+            f"Market Charges: BUY=₹{buy_c:.2f}, SELL=₹{sell_c_tg:.2f}, Total=₹{buy_c+sell_c_tg:.2f}\n"
+            f"Greeks & Decay: Delta={top['delta']:.2f}, IV={top['iv_pct']}%, Theta=₹{top['theta_lot_day']:.0f}/day (₹{top['theta_lot_hour']:.1f}/hr), "
+            f"Extrinsic={top['extrinsic_pct']}%, DecaySeverity={top['decay_severity']}\n"
+            f"Net Reward @ +{tg_pct:.0f}%: +₹{net_reward:.0f} | Net Risk @ -{sl_pct:.0f}%: -₹{net_risk:.0f} (R:R {rr_ratio}x)\n\n"
+            'Reply ONLY with JSON: {"action":"BUY" or "WAIT","sl_pct":18,"target_pct":32,"reason":"1 concise sentence"}'
+        )
+
+        if gemini_key:
+            try:
+                gemini_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
+                resp = requests.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140},
+                    },
+                    timeout=12,
+                )
+                resp.raise_for_status()
+                reply = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                m = re.search(r"\{[\s\S]*\}", reply)
+                if m:
+                    obj = json.loads(m.group(0))
+                    act = str(obj.get("action", "WAIT")).upper()
+                    sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 22.0))
+                    tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
+                    self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
+                    return {
+                        "action": "BUY" if act == "BUY" else "WAIT",
+                        "candidate": top,
+                        "sl_premium": round(prem * (1.0 - sl_p / 100.0), 2),
+                        "target_premium": round(prem * (1.0 + tg_p / 100.0), 2),
+                        "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Approved option setup.')}",
+                    }
+            except Exception:
+                pass
+
         if self._ensure_qwen():
             try:
                 import torch
 
-                prompt = (
-                    "You are an NSE F&O Options Risk Evaluator managing ₹20,000 principal (Long Options only).\n"
-                    f"Contract: {contract} | Lot: {top['lots']}x{top['lot_size']}={qty} qty | Premium: ₹{prem:.2f} (Outlay ₹{top['capital_required']:,.2f} / Cash ₹{cash_balance:,.2f})\n"
-                    f"Stage 2 Research: {research['summary']} | Composite WinProb: {win_prob*100:.1f}%\n"
-                    f"Stage 3 News Cross-Check: {news_check['summary']}\n"
-                    f"Market Charges: BUY=₹{buy_c:.2f}, SELL=₹{sell_c_tg:.2f}, Total=₹{buy_c+sell_c_tg:.2f}\n"
-                    f"Greeks & Decay: Delta={top['delta']:.2f}, IV={top['iv_pct']}%, Theta=₹{top['theta_lot_day']:.0f}/day (₹{top['theta_lot_hour']:.1f}/hr), "
-                    f"Extrinsic={top['extrinsic_pct']}%, DecaySeverity={top['decay_severity']}\n"
-                    f"Net Reward @ +{tg_pct:.0f}%: +₹{net_reward:.0f} | Net Risk @ -{sl_pct:.0f}%: -₹{net_risk:.0f} (R:R {rr_ratio}x)\n\n"
-                    'Reply ONLY with JSON: {"action":"BUY" or "WAIT","sl_pct":18,"target_pct":32,"reason":"1 concise sentence"}'
-                )
                 messages = [
                     {"role": "system", "content": "Output valid compact JSON only. Account for NSE option charges and Theta decay."},
                     {"role": "user", "content": prompt},
