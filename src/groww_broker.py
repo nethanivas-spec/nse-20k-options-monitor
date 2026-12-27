@@ -331,23 +331,32 @@ class GrowwOptionsLedger:
         """
         Determines safe lot count within ₹20,000 principal:
         1. Caps single-trade outlay at 78% of cash (~₹15,600)
-        2. Caps max Stop-Loss risk (`qty * premium * sl_pct + roundtrip_fees`) <= ₹1,150
-           so a full SL never breaches the -₹1,200 daily loss cap.
+        2. Uses slipped BUY (`*1.005`) and slipped SL SELL (`*0.995`) against
+           `remaining_daily_loss_budget = max(0, 1150 + min(0, realized_net_pnl_today()))`
+           so even 2 losing trades in a day cannot breach the -₹1,200 daily loss cap.
         """
         if premium <= 0 or lot_size <= 0:
             return 0
         cash = float(self.state["cash_balance"])
         budget = min(cash - 120.0, cash * MAX_CAPITAL_PER_TRADE_PCT)
-        cost_per_lot = premium * lot_size
+        slipped_buy = round(premium * 1.005, 2)
+        cost_per_lot = slipped_buy * lot_size
         if cost_per_lot <= 0 or cost_per_lot > budget:
             return 0
+
+        realized_today = min(0.0, self.realized_net_pnl_today())
+        remaining_risk_budget = max(0.0, 1150.0 + realized_today)
+        if remaining_risk_budget < 200.0:
+            return 0
+
         lots = min(2, int(budget // cost_per_lot))
         while lots > 0:
             qty = lots * lot_size
-            buy_c = calculate_nse_option_charges(premium, qty, "BUY").total_charges
-            sell_c = calculate_nse_option_charges(premium * (1.0 - sl_pct), qty, "SELL").total_charges
-            max_sl_loss = (premium * qty * sl_pct) + buy_c + sell_c
-            if (premium * qty) + buy_c + sell_c <= cash and max_sl_loss <= 1150.0:
+            slipped_sl_sell = round(slipped_buy * (1.0 - sl_pct) * 0.995, 2)
+            buy_c = calculate_nse_option_charges(slipped_buy, qty, "BUY").total_charges
+            sell_c = calculate_nse_option_charges(slipped_sl_sell, qty, "SELL").total_charges
+            max_sl_loss = ((slipped_buy - slipped_sl_sell) * qty) + buy_c + sell_c
+            if (slipped_buy * qty) + buy_c + sell_c <= cash and max_sl_loss <= remaining_risk_budget:
                 return lots
             lots -= 1
         return 0
@@ -560,6 +569,7 @@ class GrowwOptionsLedger:
         )
 
         gross_pnl = round((exit_premium - entry_p) * qty, 2)
+        est_slippage_inr = round(((entry_p * 0.005) + (exit_premium * 0.005)) * qty, 2)
         total_trade_charges = round(buy_charges + sell_fee.total_charges, 2)
         net_pnl = round(gross_pnl - total_trade_charges, 2)
         net_return_pct = round((net_pnl / max(1.0, entry_p * qty)) * 100.0, 2)
@@ -578,6 +588,7 @@ class GrowwOptionsLedger:
             "sell_market_charges": sell_fee.total_charges,
             "sell_fee_detail": asdict(sell_fee),
             "total_charges": total_trade_charges,
+            "slippage_inr": est_slippage_inr,
             "theta_bled_inr": theta_bled,
             "gross_pnl": gross_pnl,
             "net_pnl": net_pnl,

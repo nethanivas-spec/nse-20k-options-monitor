@@ -498,7 +498,7 @@ class NseOptionsBrain:
         )
 
         if gemini_key:
-            for gemini_model in (os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.0-flash"):
+            for gemini_model in (os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"), "gemini-3.5-flash-lite"):
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
                     resp = requests.post(
