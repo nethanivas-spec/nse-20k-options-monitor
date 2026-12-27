@@ -714,11 +714,20 @@
     function renderState(data) {
       const c = data.computed || {};
       const m = data.market_snapshot || {};
-      const ps = data.pipeline_stages || {};
       const initCap = Number(data.initial_capital || 20000);
 
-      document.getElementById("sub-updated").textContent =
-        `Last encrypted snapshot: ${data.last_updated_ist || "—"} • Locked Principal: ${fmtInr(initCap)}`;
+      let runnerStatusHtml = "";
+      if (data.last_updated_ist) {
+        const cleanTs = data.last_updated_ist.replace(" IST", "").replace(" ", "T") + "+05:30";
+        const ageMin = (Date.now() - new Date(cleanTs).getTime()) / 60000;
+        if (!isNaN(ageMin) && ageMin <= 3.5) {
+          runnerStatusHtml = `<span style="color:var(--groww-green);font-weight:700">🟢 LIVE ENGINE ACTIVE</span>`;
+        } else {
+          runnerStatusHtml = `<span style="color:var(--groww-red);font-weight:700">🔴 ENGINE OFFLINE / SLEEPING — Showing Last Saved Snapshot</span>`;
+        }
+      }
+      document.getElementById("sub-updated").innerHTML =
+        `${runnerStatusHtml} • Last snapshot: ${esc(data.last_updated_ist || "—")} • Locked Principal: ${fmtInr(initCap)}`;
 
       setStage(1, ps.stage_1_pull_verify);
       setStage(2, ps.stage_2_research_analyze);
