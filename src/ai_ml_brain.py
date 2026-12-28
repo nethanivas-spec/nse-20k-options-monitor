@@ -248,8 +248,9 @@ class NseOptionsBrain:
         prior_pe = self.daily_prior_pe
 
         vwap_diff_pct = ((spot - vwap) / vwap) * 100.0 if vwap > 0 else 0.0
-        hw_tot = max(1, int(spot_info.get("heavyweights_total") or 10))
-        hw_green_ratio = float(spot_info.get("heavyweights_green") or 5) / hw_tot
+        hw_tot_raw = spot_info.get("heavyweights_total")
+        hw_green_raw = spot_info.get("heavyweights_green")
+        hw_green_ratio = 0.5 if (hw_tot_raw is None or hw_green_raw is None or int(hw_tot_raw) <= 0) else float(hw_green_raw) / float(int(hw_tot_raw))
         ret_15m = float(spot_info.get("ret_15m_pct") or 0.0)
         ret_30m = float(spot_info.get("ret_30m_pct") or 0.0)
         rsi_5m = float(spot_info.get("intraday_rsi_14") or 50.0)
