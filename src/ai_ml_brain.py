@@ -148,7 +148,8 @@ class NseOptionsBrain:
         self._finbert_score_cache: Dict[str, float] = {}
         self._qwen_tokenizer = None
         self._qwen_model = None
-        self.active_stack_label = "LightGBM + FinBERT + Gemini + BSM Theta Engine"
+        default_llm_tag = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() if os.environ.get("GEMINI_API_KEY", "").strip() else "Gemini-Flash"
+        self.active_stack_label = f"LightGBM + FinBERT + {default_llm_tag} + BSM Theta"
 
     # ------------------------------------------------------------------
     # Stage 2: Research & Analyze (LightGBM + Option Chain OI + Heavyweights)
@@ -662,6 +663,7 @@ class NseOptionsBrain:
             raw_chain = [
                 os.environ.get("GEMINI_MODEL", "").strip(),
                 "gemini-3.8-flash",
+                "gemini-3.5-flash",
                 "gemini-3.5-flash-lite",
             ]
             model_chain: List[str] = []
@@ -676,8 +678,12 @@ class NseOptionsBrain:
                     resp = requests.post(
                         url,
                         json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140},
+                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                            "generationConfig": {
+                                "temperature": 0.1,
+                                "maxOutputTokens": 512,
+                                "responseMimeType": "application/json",
+                            },
                         },
                         timeout=14,
                     )
