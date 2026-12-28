@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: nse-20k-options-mock-trader-v2
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  cancel-in-progress: false
 
 jobs:
   morning_session:
