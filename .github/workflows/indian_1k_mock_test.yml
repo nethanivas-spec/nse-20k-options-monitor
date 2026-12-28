@@ -152,4 +152,9 @@ jobs:
           TZ: Asia/Kolkata
           PYTHONUNBUFFERED: "1"
         run: |
-          python -m src.runner --mode session --until-ist 15:34 --llm-mode auto --git-push
+          EXTRA_FLAGS=""
+          if [ "${{ needs.morning_session.result }}" != "success" ]; then
+            echo "WARNING: morning_session did not succeed; blocking new BUY entries to avoid stale-ledger trades."
+            EXTRA_FLAGS="--no-new-entries"
+          fi
+          python -m src.runner --mode session --until-ist 15:34 --llm-mode auto --git-push $EXTRA_FLAGS

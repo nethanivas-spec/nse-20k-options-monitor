@@ -37,40 +37,52 @@ def current_ist_minutes() -> int:
     return dt.hour * 60 + dt.minute
 
 
-def git_sync_encrypted_state(repo_root: Path, commit_msg: str) -> bool:
-    try:
-        enc_web = repo_root / "docs" / "encrypted_state.json"
-        enc_led = repo_root / "data" / "ledger.enc"
-        web_bytes = enc_web.read_bytes() if enc_web.exists() else None
-        led_bytes = enc_led.read_bytes() if enc_led.exists() else None
+def git_sync_encrypted_state(repo_root: Path, commit_msg: str, max_retries: int = 1) -> bool:
+    attempts = max(1, int(max_retries))
+    for attempt in range(attempts):
+        try:
+            enc_web = repo_root / "docs" / "encrypted_state.json"
+            enc_led = repo_root / "data" / "ledger.enc"
+            web_bytes = enc_web.read_bytes() if enc_web.exists() else None
+            led_bytes = enc_led.read_bytes() if enc_led.exists() else None
 
-        # Abort any interrupted rebase and sync cleanly with origin/main so state pushes never conflict
-        subprocess.run(["git", "rebase", "--abort"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True)
-        if fetch.returncode == 0:
-            subprocess.run(["git", "reset", "--mixed", "origin/main"], cwd=repo_root, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cycles_dir = repo_root / "data" / "cycles"
+            cycle_backups: dict[Path, bytes] = {}
+            if cycles_dir.exists():
+                for cf in cycles_dir.glob("*.enc"):
+                    cycle_backups[cf] = cf.read_bytes()
 
-        if web_bytes is not None:
-            enc_web.parent.mkdir(parents=True, exist_ok=True)
-            enc_web.write_bytes(web_bytes)
-        if led_bytes is not None:
-            enc_led.parent.mkdir(parents=True, exist_ok=True)
-            enc_led.write_bytes(led_bytes)
+            # Abort any interrupted rebase and sync cleanly with origin/main so state pushes never conflict
+            subprocess.run(["git", "rebase", "--abort"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True)
+            if fetch.returncode == 0:
+                subprocess.run(["git", "reset", "--mixed", "origin/main"], cwd=repo_root, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
-        cycles_dir = repo_root / "data" / "cycles"
-        if cycles_dir.exists():
-            subprocess.run(["git", "add", "data/cycles"], cwd=repo_root, check=False)
-        diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
-        if diff.returncode == 0:
-            return False
-        subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_root, check=True)
-        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=repo_root, check=True)
-        print(f"[GIT-SYNC] {commit_msg}", flush=True)
-        return True
-    except Exception as exc:
-        print(f"[GIT-SYNC-ERR] {exc}", flush=True)
-        return False
+            if web_bytes is not None:
+                enc_web.parent.mkdir(parents=True, exist_ok=True)
+                enc_web.write_bytes(web_bytes)
+            if led_bytes is not None:
+                enc_led.parent.mkdir(parents=True, exist_ok=True)
+                enc_led.write_bytes(led_bytes)
+            for cf, cbytes in cycle_backups.items():
+                cf.parent.mkdir(parents=True, exist_ok=True)
+                cf.write_bytes(cbytes)
+
+            subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
+            if cycles_dir.exists():
+                subprocess.run(["git", "add", "data/cycles"], cwd=repo_root, check=False)
+            diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
+            if diff.returncode == 0:
+                return True
+            subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_root, check=True)
+            subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=repo_root, check=True)
+            print(f"[GIT-SYNC] {commit_msg}", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[GIT-SYNC-ERR] attempt {attempt + 1}/{attempts}: {exc}", flush=True)
+            if attempt + 1 < attempts:
+                time.sleep(2.0 * (2 ** attempt))
+    return False
 
 
 class NseOptionsOrchestrator:
@@ -81,12 +93,14 @@ class NseOptionsOrchestrator:
         state_dir: Optional[Path] = None,
         llm_mode: str = "auto",
         git_auto_push: bool = False,
+        allow_new_entries: bool = True,
     ) -> None:
         self.repo_root = repo_root
         self.passcode = passcode
         self.state_dir = state_dir or (repo_root / "data")
         self.encrypted_web_path = repo_root / "docs" / "encrypted_state.json"
         self.git_auto_push = git_auto_push
+        self.allow_new_entries = allow_new_entries
 
         self.ledger = GrowwOptionsLedger(state_dir=self.state_dir, passcode=passcode)
         self.mcp = NseBseMcpClient(local_repo_dir=repo_root / "nse-bse-mcp", auto_start=True)
@@ -94,7 +108,7 @@ class NseOptionsOrchestrator:
         self._trained_today: Optional[str] = None
         self._last_git_push_ts: float = 0.0
 
-    def publish_state(self, force_git_push: bool = False) -> None:
+    def publish_state(self, force_git_push: bool = False, require_push_success: bool = False) -> bool:
         self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
         self.ledger.save(keep_local_plain=False)
         payload = self.ledger.export_dashboard_payload()
@@ -103,11 +117,16 @@ class NseOptionsOrchestrator:
         if self.git_auto_push:
             now_ts = time.time()
             if force_git_push or (now_ts - self._last_git_push_ts >= 90.0):
-                git_sync_encrypted_state(
+                pushed = git_sync_encrypted_state(
                     self.repo_root,
                     f"chore(options-monitor): update encrypted ₹20K NSE state [{now_ist().strftime('%H:%M:%S IST')}]",
+                    max_retries=3 if force_git_push else 1,
                 )
                 self._last_git_push_ts = now_ts
+                if require_push_success and not pushed:
+                    raise RuntimeError("FATAL: Final handoff/EOD git push failed after retries.")
+                return pushed
+        return True
 
     def _recover_orphan_if_any(self) -> None:
         recovered = self.ledger.reconcile_orphaned_position()
@@ -500,7 +519,7 @@ class NseOptionsOrchestrator:
                         )
                         self.publish_state()
                 else:
-                    self._safe_run_cycle(allow_new_entries=True)
+                    self._safe_run_cycle(allow_new_entries=self.allow_new_entries)
                 sleep_s = 20 if self.ledger.state.get("open_position") else 45
                 time.sleep(sleep_s)
                 continue
@@ -532,7 +551,7 @@ class NseOptionsOrchestrator:
             )
         else:
             self.ledger.state["bot_status"] = "MIDDAY_SESSION_HANDOFF"
-        self.publish_state(force_git_push=True)
+        self.publish_state(force_git_push=True, require_push_success=True)
 
     def shutdown(self) -> None:
         self.mcp.close()
@@ -578,6 +597,7 @@ def main() -> None:
     parser.add_argument("--git-push", action="store_true", help="Auto-commit & push encrypted state")
     parser.add_argument("--serve-port", type=int, default=0, help="Serve private monitor webpage on port")
     parser.add_argument("--allow-entry-in-scan", action="store_true", help="Allow paper entry during single-scan")
+    parser.add_argument("--no-new-entries", action="store_true", help="Disable new BUY entries (manage/close open position only)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -594,6 +614,7 @@ def main() -> None:
         state_dir=Path(args.state_dir) if args.state_dir else None,
         llm_mode=args.llm_mode,
         git_auto_push=args.git_push,
+        allow_new_entries=not args.no_new_entries,
     )
     try:
         if args.mode == "single-scan":
