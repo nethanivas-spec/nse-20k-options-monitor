@@ -702,30 +702,33 @@ class NseBseMcpClient:
         strike: float,
         option_type: str,
         spot_hint: float,
-        vix_hint: float,
+        contract_iv_hint: float,
     ) -> Tuple[float, float, bool]:
         """
         Returns `(live_premium, live_iv_pct, is_synthetic_fallback)` for an open held NIFTY option contract.
-        Tier-3 Black-Scholes is permitted ONLY as emergency mark-to-market for an already-open position
-        and flags `is_synthetic_fallback=True` for trade ledger auditing.
+        Retries once on transient NSE 403/timeout. If emergency Black-Scholes MTM is needed, it strictly uses
+        `contract_iv_hint` (`pos['last_iv']`, the contract's actual last-known IV) — NEVER `india_vix`!
         """
         opt = option_type.upper()
-        live_res = self._fetch_live_nse_v3_chain(expiry)
-        if live_res is not None:
-            filtered, _ = live_res
-            for row in filtered.get("data") or []:
-                if abs(float(row.get("strikePrice") or 0) - float(strike)) < 0.5:
-                    leg = row.get(opt) or {}
-                    ltp = float(leg.get("lastPrice") or 0.0)
-                    iv = float(leg.get("impliedVolatility") or vix_hint or 14.5)
-                    if ltp > 0:
-                        return round(ltp, 2), round(iv, 2), False
+        for attempt in range(2):
+            live_res = self._fetch_live_nse_v3_chain(expiry)
+            if live_res is not None:
+                filtered, _ = live_res
+                for row in filtered.get("data") or []:
+                    if abs(float(row.get("strikePrice") or 0) - float(strike)) < 0.5:
+                        leg = row.get(opt) or {}
+                        ltp = float(leg.get("lastPrice") or 0.0)
+                        iv = float(leg.get("impliedVolatility") or contract_iv_hint or 14.5)
+                        if ltp > 0:
+                            return round(ltp, 2), round(iv, 2), False
+            if attempt == 0:
+                time.sleep(0.8)
 
-        # Emergency MTM Fallback for already-open position only
+        # Emergency MTM Fallback using the contract's own last-known IV (NEVER india_vix)
         now = datetime.now(IST)
         exp_dt = parse_nse_expiry_ist(expiry)
         t_years = max(300.0, (exp_dt - now).total_seconds()) / (365.0 * 86400.0)
-        iv = max(9.0, float(vix_hint or 14.5))
+        iv = max(6.0, float(contract_iv_hint or 15.0))
         theo = max(0.5, round(bs_option_price(spot_hint, strike, t_years, 0.0675, iv / 100.0, opt), 2))
         return theo, round(iv, 2), True
 
@@ -733,10 +736,10 @@ class NseBseMcpClient:
     # NSE Corporate Announcements & Circulars for Stage-3 News Cross-Check
     # ------------------------------------------------------------------
 
-    def get_nse_market_news_headlines(self, days_back: int = 3) -> List[str]:
+    def get_nse_market_news_headlines(self, days_back: int = 1) -> List[str]:
         """
-        Pulls latest material NSE corporate filings across top NIFTY 50 heavyweights + general market filings.
-        Cached for 5 minutes (300s) and stripped of routine compliance boilerplate so FinBERT scores real catalysts.
+        Pulls today/overnight (`days_back=1`) material NSE corporate filings across top NIFTY 50 heavyweights.
+        Cached for 5 minutes (300s) and stripped of compliance/board-meeting/rating/AGM boilerplate.
         """
         now_ts = time.time()
         if self._news_cache_ts > 0 and (now_ts - self._news_cache_ts < 300.0):
@@ -752,21 +755,38 @@ class NseBseMcpClient:
             "analyst/institutional investor meet",
             "schedule of analyst",
             "intimation of schedule",
+            "investor meet",
+            "analyst meet",
+            "board meeting",
+            "credit rating",
+            "reaffirmation of",
+            "regulation 30",
+            "reg 30",
+            "reg. 30",
+            "annual general meeting",
+            "extraordinary general meeting",
+            "agm",
+            "egm",
+            "book closure",
+            "record date",
+            "transcript of",
+            "audio recording",
             "esop",
             "esos",
             "allotment of equity shares under employee",
             "postal ballot",
             "scrutinizer",
             "iepf",
-            "compliance certificate under reg",
+            "compliance certificate",
         )
 
-        end_dt = datetime.now()
-        start_dt = end_dt - timedelta(days=days_back)
+        end_dt = datetime.now(IST)
+        start_dt = end_dt - timedelta(days=max(1, int(days_back)))
         headlines: List[str] = []
+        seen_ids: set[str] = set()
 
-        # Pull general NSE corporate announcements + top 4 heavyweights
-        for sym in (None, "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY"):
+        # Pull general NSE corporate announcements + top NIFTY heavyweights
+        for sym in (None, "HDFCBANK", "RELIANCE", "ICICIBANK", "INFY", "TCS"):
             try:
                 args: Dict[str, Any] = {
                     "from_date": start_dt.strftime("%Y-%m-%d"),
@@ -778,11 +798,15 @@ class NseBseMcpClient:
                 rows = self.call_tool("nse_corporate_announcements", args)
                 if isinstance(rows, list):
                     for r in rows[:4]:
-                        comp = str(r.get("symbol") or r.get("sm_name") or sym or "NSE").strip()
+                        fid = str(r.get("seq_id") or r.get("an_dt") or r.get("dt") or "") + "|" + str(r.get("symbol") or sym or "")
+                        if fid and fid in seen_ids:
+                            continue
+                        seen_ids.add(fid)
+                        comp = str(r.get("symbol") or r.get("sm_name") or sym or "NSE").strip().upper()
                         desc = str(r.get("desc") or r.get("subject") or "").strip()
                         att = str(r.get("attchmntText") or "").strip()
                         line = f"[{comp}] {desc} - {att}".strip(" -")
-                        low_line = line.lower()
+                        low_line = f" {line.lower()} "
                         if any(bp in low_line for bp in boilerplate_noise):
                             continue
                         if len(line) > 12 and line not in headlines:

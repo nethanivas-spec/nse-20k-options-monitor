@@ -250,6 +250,7 @@ def evaluate_holding_decay_action(
     current_spot: float,
     decay_profile: OptionDecayProfile,
     now: Optional[datetime] = None,
+    trailing_activated: bool = False,
 ) -> Dict[str, Any]:
     """
     Continuously audits an open/held option position for Theta Decay erosion.
@@ -274,9 +275,14 @@ def evaluate_holding_decay_action(
     should_exit_for_decay = False
     exit_reason = ""
 
-    # Rule 1: Expiry Day afternoon Gamma/Theta cliff (>= 14:15 IST on 0-DTE and trade not strongly profitable)
+    # Rule 1: Expiry Day afternoon Gamma/Theta cliff (>= 14:15 IST on 0-DTE when not locked in trailing profit)
     ist_minutes = curr_dt.hour * 60 + curr_dt.minute
-    if decay_profile.dte_days <= 0.35 and ist_minutes >= (14 * 60 + 15) and pnl_pct < 12.0:
+    if (
+        decay_profile.dte_days <= 0.35
+        and ist_minutes >= (14 * 60 + 15)
+        and pnl_pct < 12.0
+        and not trailing_activated
+    ):
         should_exit_for_decay = True
         exit_reason = (
             f"EXPIRY_THETA_CLIFF_EXIT: 0-DTE post-14:15 IST losing ₹{abs(decay_profile.theta_per_lot_hour):.1f}/hr "
@@ -296,11 +302,12 @@ def evaluate_holding_decay_action(
             f"~₹{est_decay_bled_inr:.0f} ({decay_profile.decay_severity})."
         )
 
-    # Rule 3: Pre-close Overnight Theta Protection (>= 15:05 IST when trade is not strongly trending in profit;
-    # profitable runners >= +10% with active trailing SL ride until trailing SL hits or 15:15 mandatory square-off)
+    # Rule 3: Pre-close Overnight Theta Protection (>= 15:05 IST when not locked in trailing profit;
+    # trailing-locked trades ride until trailing SL hits or 15:15 mandatory square-off)
     elif (
         ist_minutes >= (15 * 60 + 5)
         and pnl_pct < 10.0
+        and not trailing_activated
         and (decay_profile.overnight_decay_est_inr >= 260.0 or decay_profile.dte_days <= 2.5)
     ):
         should_exit_for_decay = True

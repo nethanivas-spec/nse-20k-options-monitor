@@ -106,13 +106,141 @@ class NseOptionsOrchestrator:
                 )
                 self._last_git_push_ts = now_ts
 
+    def _recover_orphan_if_any(self) -> None:
+        recovered = self.ledger.reconcile_orphaned_position()
+        if recovered:
+            print(
+                f"[{now_ist().strftime('%H:%M:%S IST')}] [ORPHAN-RECOVERY] Settled prior-day orphaned trade "
+                f"{recovered['contract_symbol']} @ ₹{recovered['exit_premium']:.2f} (Net ₹{recovered['net_pnl']:+.2f})",
+                flush=True,
+            )
+            self.publish_state(force_git_push=True)
+
+    def _safe_run_cycle(self, allow_new_entries: bool = True) -> None:
+        """P0 Exception Guard: Ensures a transient network/API hiccup never crashes the session loop."""
+        try:
+            self.run_five_stage_cycle(allow_new_entries=allow_new_entries)
+        except Exception as exc:
+            err_msg = f"Cycle error caught Safely ({type(exc).__name__}): {exc}"
+            print(f"[{now_ist().strftime('%H:%M:%S IST')}] [LOOP-ERR] {err_msg}", flush=True)
+            self.ledger.log_thought("WARN", "LOOP-ERR", err_msg)
+
     def run_five_stage_cycle(self, allow_new_entries: bool = True) -> None:
         """
         Executes the strict 5-stage pipeline:
-        1. Pull & Verify -> 2. Research & Analyze -> 3. News Cross-Check -> 4. Evaluation -> 5. Action
+        - Fast-path (P0 #5): When an open position is held, monitors SL/Target/Theta/15:15 square-off
+          directly from live Spot + Contract Quote (decoupled from 1y yfinance `hist_df`!).
+        - Flat scan: 1. Pull & Verify -> 2. Research & Analyze -> 3. News Cross-Check -> 4. Evaluation -> 5. Action
         """
+        # Startup / Midnight safety: never carry an orphaned prior-day or expired option
+        self._recover_orphan_if_any()
+
         # ==============================================================
-        # STAGE 1: PULL THE DATA AND VERIFY
+        # FAST-PATH: OPEN POSITION MONITORING (DECOUPLED FROM `hist_df`)
+        # ==============================================================
+        open_pos = self.ledger.state.get("open_position")
+        if open_pos:
+            spot_info = self.mcp.get_nifty_spot_and_breadth()
+            live_spot = float(spot_info.get("nifty50") or open_pos.get("last_spot") or open_pos.get("entry_spot") or 24000.0)
+            if spot_info.get("nifty50"):
+                self.ledger.state.setdefault("market_snapshot", {})["nifty50"] = spot_info["nifty50"]
+                self.ledger.state["market_snapshot"]["nifty_change_pct"] = spot_info.get("nifty_change_pct")
+                self.ledger.state["market_snapshot"]["nifty_vwap"] = spot_info.get("nifty_vwap")
+                self.ledger.state["market_snapshot"]["india_vix"] = spot_info.get("india_vix")
+
+            self.ledger.state["bot_status"] = f"HOLDING ({open_pos['contract_symbol']})"
+            contract_iv = float(open_pos.get("last_iv") or open_pos.get("entry_iv") or 15.0)
+            live_prem, live_iv, used_synth_mtm = self.mcp.lookup_specific_option_quote(
+                expiry=open_pos["expiry"],
+                strike=float(open_pos["strike"]),
+                option_type=open_pos["option_type"],
+                spot_hint=live_spot,
+                contract_iv_hint=contract_iv,
+            )
+            ist_min = current_ist_minutes()
+
+            # P0 #3: Never trigger SL/Target from a synthetic quote on the first 4 consecutive 403/failed polls
+            allow_price_triggers = True
+            mtm_tag = ""
+            if used_synth_mtm:
+                fails = int(open_pos.get("consecutive_quote_failures") or 0) + 1
+                open_pos["consecutive_quote_failures"] = fails
+                if fails <= 4 and ist_min < parse_hhmm_to_minutes("15:15"):
+                    allow_price_triggers = False
+                    eval_prem = float(open_pos.get("last_premium") or open_pos["entry_premium"])
+                    mtm_tag = f" [TRANSIENT 403 SKIP {fails}/4 — Holding last verified LTP ₹{eval_prem:.2f}]"
+                    self.ledger.log_thought(
+                        "WARN",
+                        "QUOTE-403-SKIP",
+                        f"{open_pos['contract_symbol']} live quote unavailable (poll {fails}/4) — skipping SL/Target to prevent phantom synthetic exit.",
+                    )
+                else:
+                    eval_prem = live_prem
+                    open_pos["synthetic_fallback_used"] = True
+                    open_pos["synthetic_quote_polls"] = int(open_pos.get("synthetic_quote_polls") or 0) + 1
+                    mtm_tag = f" [SYNTHETIC MTM @ contract IV {contract_iv:.1f}% (outage poll #{fails})]"
+            else:
+                open_pos["consecutive_quote_failures"] = 0
+                eval_prem = live_prem
+
+            self.ledger.update_pipeline_stage(
+                "stage_1_pull_verify",
+                "PASS" if not used_synth_mtm else "DEGRADED_HOLD_MTM",
+                f"Open-Position Fast Poll: NIFTY @ {live_spot:,.2f} | {open_pos['contract_symbol']} LTP ₹{eval_prem:.2f}{mtm_tag}",
+            )
+            self.ledger.update_pipeline_stage(
+                "stage_2_research_analyze",
+                "ACTIVE_HOLD",
+                f"Monitoring held {open_pos['contract_symbol']} @ ₹{eval_prem:.2f}{mtm_tag} (Spot {live_spot:,.2f}, IV {live_iv}%).",
+            )
+
+            headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
+            news = self.brain.crosscheck_news(headlines, open_pos["option_type"])
+            self.ledger.update_pipeline_stage("stage_3_news_crosscheck", "PASS" if not news["conflict"] else "WARN", news["summary"])
+
+            trigger = self.ledger.refresh_holding_and_check_decay(
+                live_premium=eval_prem,
+                live_spot=live_spot,
+                live_iv=live_iv,
+                allow_price_triggers=allow_price_triggers,
+                severe_news_halt=bool(news.get("severe_halt", False)),
+            )
+            if ist_min >= parse_hhmm_to_minutes("15:15") and not trigger:
+                trigger = "MANDATORY_1515_NSE_FNO_SQUAREOFF"
+
+            ds = (self.ledger.state["open_position"] or {}).get("decay_status", {})
+            dp = ds.get("profile", {})
+            eval_msg = (
+                f"Decay Check: Theta=₹{dp.get('theta_per_lot_day', 0):.0f}/day (₹{dp.get('theta_per_lot_hour', 0):.1f}/hr), "
+                f"Bled so far ~₹{ds.get('estimated_theta_bled_inr', 0):.0f}, Extrinsic={dp.get('extrinsic_pct_of_premium', 0)}% "
+                f"[{dp.get('decay_severity', 'OK')}]."
+            )
+            self.ledger.update_pipeline_stage("stage_4_evaluation", "EXIT_SIGNAL" if trigger else "HOLD_OK", eval_msg)
+
+            if trigger:
+                exit_px = live_prem if (not used_synth_mtm or allow_price_triggers or ist_min >= parse_hhmm_to_minutes("15:15")) else eval_prem
+                closed = self.ledger.close_option_sell(exit_px, live_spot, trigger)
+                print(
+                    f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 5] EXECUTED_SELL: {open_pos['contract_symbol']} @ ₹{closed['exit_premium']:.2f} ({trigger}) | Net ₹{closed['net_pnl']:+.2f}",
+                    flush=True,
+                )
+                self.ledger.update_pipeline_stage(
+                    "stage_5_action",
+                    "EXECUTED_SELL",
+                    f"SOLD {open_pos['contract_symbol']} @ ₹{closed['exit_premium']:.2f} ({trigger}) | Net P&L ₹{closed['net_pnl']:+.2f} after BUY+SELL charges.",
+                )
+                self.publish_state(force_git_push=True)
+            else:
+                self.ledger.update_pipeline_stage(
+                    "stage_5_action",
+                    "HOLDING",
+                    f"Holding {open_pos['contract_symbol']} (SL ₹{self.ledger.state['open_position']['stop_loss_premium']:.2f} / Target ₹{open_pos['target_premium']:.2f}).",
+                )
+                self.publish_state()
+            return
+
+        # ==============================================================
+        # STAGE 1: PULL THE DATA AND VERIFY (FLAT — SCANNING FOR ENTRY)
         # ==============================================================
         spot_info = self.mcp.get_nifty_spot_and_breadth()
         hist_df = self.mcp.get_nifty_historical_ohlcv()
@@ -168,74 +296,6 @@ class NseOptionsOrchestrator:
         self.ledger.state["option_chain_window"] = chain["strikes"]
 
         # ==============================================================
-        # IF CURRENTLY HOLDING AN OPEN OPTION: ALWAYS CHECK DECAY VALUE!
-        # ==============================================================
-        open_pos = self.ledger.state.get("open_position")
-        if open_pos:
-            self.ledger.state["bot_status"] = f"HOLDING ({open_pos['contract_symbol']})"
-            live_prem, live_iv, used_synth_mtm = self.mcp.lookup_specific_option_quote(
-                expiry=open_pos["expiry"],
-                strike=float(open_pos["strike"]),
-                option_type=open_pos["option_type"],
-                spot_hint=float(spot_info["nifty50"]),
-                vix_hint=float(spot_info.get("india_vix") or 14.5),
-            )
-            if used_synth_mtm:
-                open_pos["synthetic_fallback_used"] = True
-                open_pos["synthetic_quote_polls"] = int(open_pos.get("synthetic_quote_polls") or 0) + 1
-            ist_min = current_ist_minutes()
-
-            mtm_tag = " [SYNTHETIC MTM FALLBACK]" if used_synth_mtm else ""
-            self.ledger.update_pipeline_stage(
-                "stage_2_research_analyze",
-                "ACTIVE_HOLD",
-                f"Monitoring held {open_pos['contract_symbol']} @ ₹{live_prem:.2f}{mtm_tag} (Spot {spot_info['nifty50']:,.2f}, IV {live_iv}%).",
-            )
-
-            headlines = self.mcp.get_nse_market_news_headlines(days_back=2)
-            news = self.brain.crosscheck_news(headlines, open_pos["option_type"])
-            self.ledger.update_pipeline_stage("stage_3_news_crosscheck", "PASS" if not news["conflict"] else "WARN", news["summary"])
-
-            # Stage 4: Always recompute Theta Decay Value, Trailing SL, Target & 15:15 Mandatory Square-off
-            trigger = self.ledger.refresh_holding_and_check_decay(
-                live_premium=live_prem,
-                live_spot=float(spot_info["nifty50"]),
-                live_iv=live_iv,
-            )
-            ds = (self.ledger.state["open_position"] or {}).get("decay_status", {})
-            dp = ds.get("profile", {})
-
-            if ist_min >= parse_hhmm_to_minutes("15:15") and not trigger:
-                trigger = "MANDATORY_1515_NSE_FNO_SQUAREOFF"
-            elif news.get("severe_halt") and not trigger:
-                trigger = "NEWS_RISK_EMERGENCY_EXIT"
-
-            eval_msg = (
-                f"Decay Check: Theta=₹{dp.get('theta_per_lot_day', 0):.0f}/day (₹{dp.get('theta_per_lot_hour', 0):.1f}/hr), "
-                f"Bled so far ~₹{ds.get('estimated_theta_bled_inr', 0):.0f}, Extrinsic={dp.get('extrinsic_pct_of_premium', 0)}% "
-                f"[{dp.get('decay_severity', 'OK')}]."
-            )
-            self.ledger.update_pipeline_stage("stage_4_evaluation", "EXIT_SIGNAL" if trigger else "HOLD_OK", eval_msg)
-
-            # Stage 5: Action
-            if trigger:
-                closed = self.ledger.close_option_sell(live_prem, float(spot_info["nifty50"]), trigger)
-                self.ledger.update_pipeline_stage(
-                    "stage_5_action",
-                    "EXECUTED_SELL",
-                    f"SOLD {open_pos['contract_symbol']} @ ₹{live_prem:.2f} ({trigger}) | Net P&L ₹{closed['net_pnl']:+.2f} after BUY+SELL charges.",
-                )
-                self.publish_state(force_git_push=True)
-            else:
-                self.ledger.update_pipeline_stage(
-                    "stage_5_action",
-                    "HOLDING",
-                    f"Holding {open_pos['contract_symbol']} (SL ₹{self.ledger.state['open_position']['stop_loss_premium']:.2f} / Target ₹{open_pos['target_premium']:.2f}).",
-                )
-                self.publish_state()
-            return
-
-        # ==============================================================
         # STAGE 2: RESEARCH & ANALYZE (FLAT — SCANNING FOR OPTION ENTRY)
         # ==============================================================
         research = self.brain.research_and_rank_strikes(
@@ -257,7 +317,7 @@ class NseOptionsOrchestrator:
             top_opt_type = "PE"
         else:
             top_opt_type = research["candidates"][0]["option_type"] if research["candidates"] else "CE"
-        headlines = self.mcp.get_nse_market_news_headlines(days_back=3)
+        headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
         news_check = self.brain.crosscheck_news(headlines, top_opt_type)
         s3_status = "VETO" if (news_check["conflict"] or news_check["severe_halt"]) else "PASS"
         print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 3] {s3_status}: {news_check['summary']}", flush=True)
@@ -376,6 +436,7 @@ class NseOptionsOrchestrator:
             self.publish_state(force_git_push=True)
             return
 
+        self._recover_orphan_if_any()
         cutoff_min = parse_hhmm_to_minutes(until_ist_hhmm)
 
         while current_ist_minutes() < cutoff_min:
@@ -389,7 +450,7 @@ class NseOptionsOrchestrator:
 
             if now_m < parse_hhmm_to_minutes("09:30"):
                 self.ledger.state["bot_status"] = "OPENING_IV_SETTLE_WINDOW (09:15-09:30 IST)"
-                self.run_five_stage_cycle(allow_new_entries=False)
+                self._safe_run_cycle(allow_new_entries=False)
                 time.sleep(30)
                 continue
 
@@ -400,7 +461,7 @@ class NseOptionsOrchestrator:
                     now_m >= parse_hhmm_to_minutes("12:15")
                 )
                 if in_handoff_blackout:
-                    self.run_five_stage_cycle(allow_new_entries=False)
+                    self._safe_run_cycle(allow_new_entries=False)
                     if not self.ledger.state.get("open_position"):
                         self.ledger.state["bot_status"] = "PRE_HANDOFF_BLACKOUT (12:15-12:25 IST)"
                         self.ledger.update_pipeline_stage(
@@ -410,20 +471,20 @@ class NseOptionsOrchestrator:
                         )
                         self.publish_state()
                 else:
-                    self.run_five_stage_cycle(allow_new_entries=True)
+                    self._safe_run_cycle(allow_new_entries=True)
                 sleep_s = 20 if self.ledger.state.get("open_position") else 45
                 time.sleep(sleep_s)
                 continue
 
             if now_m < parse_hhmm_to_minutes("15:15"):
                 # Post-14:35: monitor held option & Theta decay only; no late-day entries
-                self.run_five_stage_cycle(allow_new_entries=False)
+                self._safe_run_cycle(allow_new_entries=False)
                 time.sleep(20)
                 continue
 
             if now_m < parse_hhmm_to_minutes("15:31"):
                 if self.ledger.state.get("open_position"):
-                    self.run_five_stage_cycle(allow_new_entries=False)
+                    self._safe_run_cycle(allow_new_entries=False)
                 self.ledger.state["bot_status"] = "EOD_SQUARED_OFF_ZERO_OVERNIGHT_THETA"
                 self.publish_state(force_git_push=True)
                 time.sleep(30)

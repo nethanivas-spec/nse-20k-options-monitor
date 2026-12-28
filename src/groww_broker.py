@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 import pytz
 
 from .crypto_publisher import load_encrypted_json, save_encrypted_json
-from .theta_decay import analyze_option_decay, evaluate_holding_decay_action
+from .theta_decay import analyze_option_decay, evaluate_holding_decay_action, parse_nse_expiry_ist
 
 IST = pytz.timezone("Asia/Kolkata")
 INITIAL_CAPITAL_INR = 20000.00
@@ -500,6 +500,7 @@ class GrowwOptionsLedger:
         pos_dict["fallback_reason"] = fallback_reason
         pos_dict["synthetic_fallback_used"] = False
         pos_dict["synthetic_quote_polls"] = 0
+        pos_dict["consecutive_quote_failures"] = 0
         self.state["open_position"] = pos_dict
         self._append_equity_point(f"BUY {contract_sym} ({lots}L={qty}u @ ₹{premium:.2f})")
         self.log_thought(
@@ -511,20 +512,67 @@ class GrowwOptionsLedger:
         )
         return self.state["open_position"]
 
+    def reconcile_orphaned_position(self, ref_now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+        """
+        P0 Startup Recovery: If an intraday position was orphaned in `ledger.enc` by a prior-day runner crash
+        or has already expired (`expiry < today_ist`), immediately settle it at prior-day last-known Spot/intrinsic
+        and tag `ORPHANED_PRIOR_DAY_RECOVERY` instead of pricing an expired contract against today's Spot.
+        """
+        pos = self.state.get("open_position")
+        if not pos:
+            return None
+
+        curr_dt = ref_now or now_ist()
+        today_s = curr_dt.strftime("%Y-%m-%d")
+        entry_d = str(pos.get("entry_date") or "")
+        is_expired = False
+        try:
+            exp_dt = parse_nse_expiry_ist(str(pos["expiry"]))
+            is_expired = exp_dt.date() < curr_dt.date()
+        except Exception:
+            pass
+
+        if entry_d and entry_d >= today_s and not is_expired:
+            return None
+
+        last_spot = float(pos.get("last_spot") or pos.get("entry_spot") or 0.0)
+        strike = float(pos.get("strike") or 0.0)
+        opt_side = str(pos.get("option_type") or "CE").upper()
+        if is_expired:
+            intrinsic = max(0.0, last_spot - strike) if opt_side == "CE" else max(0.0, strike - last_spot)
+            settle_prem = max(0.05, round(intrinsic, 2))
+        else:
+            settle_prem = max(0.05, float(pos.get("last_premium") or pos.get("entry_premium") or 0.05))
+
+        self.log_thought(
+            "WARN",
+            "ORPHAN-RECOVERY",
+            f"Recovered orphaned prior-day position {pos.get('contract_symbol')} (entry {entry_d}, expired={is_expired}) "
+            f"at ₹{settle_prem:.2f} (last Spot {last_spot:,.2f}).",
+        )
+        return self.close_option_sell(settle_prem, last_spot, "ORPHANED_PRIOR_DAY_RECOVERY")
+
     def refresh_holding_and_check_decay(
         self,
         live_premium: float,
         live_spot: float,
         live_iv: Optional[float] = None,
+        allow_price_triggers: bool = True,
+        severe_news_halt: bool = False,
     ) -> Optional[str]:
         """
         Updates open option LTP/Spot/IV, ALWAYS recomputes live Theta Decay Value,
-        trails Stop-Loss above BUY+SELL market charges once in profit, and returns
-        exit reason if SL, Target, or Theta Decay protection triggers!
+        drives Trailing SL strictly from spike-confirmed `highest_premium_seen`, and returns
+        exit reason if SL, Target, Emergency News Halt, or Theta Decay protection triggers!
         """
         pos = self.state.get("open_position")
         if not pos or live_premium <= 0:
-            return None
+            return "NEWS_RISK_EMERGENCY_EXIT" if (pos and severe_news_halt) else None
+
+        if not allow_price_triggers:
+            # Transient 403 skip window: preserve last verified market premium & skip SL/Target/Decay exits
+            pos["last_spot"] = round(live_spot, 2)
+            return "NEWS_RISK_EMERGENCY_EXIT" if severe_news_halt else None
 
         prev_spot = float(pos.get("last_spot") or live_spot)
         prev_high = float(pos["highest_premium_seen"])
@@ -542,42 +590,27 @@ class GrowwOptionsLedger:
             )
             two_tick_confirmed = float(pos.get("pending_peak_premium") or 0.0) > prev_high
             if jump_pct <= 0.06 or spot_corroborated or two_tick_confirmed:
-                pos["highest_premium_seen"] = round(min(live_premium, float(pos.get("pending_peak_premium") or live_premium)) if two_tick_confirmed and jump_pct > 0.06 and not spot_corroborated else live_premium, 2)
+                pos["highest_premium_seen"] = round(
+                    min(live_premium, float(pos.get("pending_peak_premium") or live_premium))
+                    if two_tick_confirmed and jump_pct > 0.06 and not spot_corroborated
+                    else live_premium,
+                    2,
+                )
                 pos["pending_peak_premium"] = round(live_premium, 2)
             else:
                 pos["pending_peak_premium"] = round(live_premium, 2)
         else:
             pos["pending_peak_premium"] = round(live_premium, 2)
 
-        decay_prof = analyze_option_decay(
-            spot=live_spot,
-            strike=float(pos["strike"]),
-            premium=live_premium,
-            qty=int(pos["qty"]),
-            expiry_str=pos["expiry"],
-            opt_type=pos["option_type"],
-            iv_pct=live_iv or float(pos.get("last_iv") or 15.0),
-        )
-        pos["last_iv"] = decay_prof.iv_pct
-
-        decay_eval = evaluate_holding_decay_action(
-            entry_time_ist_str=pos["entry_time_ist"],
-            entry_premium=float(pos["entry_premium"]),
-            current_premium=live_premium,
-            entry_spot=float(pos["entry_spot"]),
-            current_spot=live_spot,
-            decay_profile=decay_prof,
-        )
-        pos["decay_status"] = decay_eval
-
         entry_p = float(pos["entry_premium"])
         qty = int(pos["qty"])
-        rt_info = estimate_option_roundtrip_charges(entry_p, live_premium, qty)
+        confirmed_high = float(pos["highest_premium_seen"])
+        confirmed_gain_pct = ((confirmed_high - entry_p) / entry_p) * 100.0
+        rt_info = estimate_option_roundtrip_charges(entry_p, confirmed_high, qty)
         fee_pts = rt_info["breakeven_points_per_unit"]
-        gain_pct = ((live_premium - entry_p) / entry_p) * 100.0
 
-        # Lock BUY+SELL charges + profit buffer once option premium rises >= +14%
-        if gain_pct >= 14.0:
+        # Drive Trailing SL activation strictly from spike-confirmed `highest_premium_seen` (never unconfirmed 1-tick spikes)
+        if confirmed_gain_pct >= 14.0:
             locked_sl = round(max(float(pos["stop_loss_premium"]), entry_p + fee_pts + (0.04 * entry_p)), 2)
             if locked_sl > float(pos["stop_loss_premium"]):
                 pos["stop_loss_premium"] = locked_sl
@@ -586,13 +619,34 @@ class GrowwOptionsLedger:
                     self.log_thought(
                         "INFO",
                         "TRAIL-SL",
-                        f"{pos['contract_symbol']} up +{gain_pct:.1f}% -> Trailing SL raised to ₹{locked_sl:.2f} "
+                        f"{pos['contract_symbol']} confirmed peak +{confirmed_gain_pct:.1f}% -> Trailing SL raised to ₹{locked_sl:.2f} "
                         f"(locks BUY+SELL charges ₹{rt_info['total_roundtrip_charges']:.2f} + gain).",
                     )
-        # Tighter trail once option rises >= +24%
-        if gain_pct >= 24.0:
-            tight_sl = round(max(float(pos["stop_loss_premium"]), float(pos["highest_premium_seen"]) * 0.88), 2)
+        if confirmed_gain_pct >= 24.0:
+            tight_sl = round(max(float(pos["stop_loss_premium"]), confirmed_high * 0.88), 2)
             pos["stop_loss_premium"] = tight_sl
+
+        decay_prof = analyze_option_decay(
+            spot=live_spot,
+            strike=float(pos["strike"]),
+            premium=live_premium,
+            qty=qty,
+            expiry_str=pos["expiry"],
+            opt_type=pos["option_type"],
+            iv_pct=live_iv or float(pos.get("last_iv") or 15.0),
+        )
+        pos["last_iv"] = decay_prof.iv_pct
+
+        decay_eval = evaluate_holding_decay_action(
+            entry_time_ist_str=pos["entry_time_ist"],
+            entry_premium=entry_p,
+            current_premium=live_premium,
+            entry_spot=float(pos["entry_spot"]),
+            current_spot=live_spot,
+            decay_profile=decay_prof,
+            trailing_activated=bool(pos.get("trailing_activated", False)),
+        )
+        pos["decay_status"] = decay_eval
 
         # Priority 1: Hard / Trailing Stop-Loss
         if live_premium <= float(pos["stop_loss_premium"]):
@@ -600,7 +654,10 @@ class GrowwOptionsLedger:
         # Priority 2: Profit Target
         if live_premium >= float(pos["target_premium"]):
             return "TARGET_HIT"
-        # Priority 3: Holding Theta Decay Guardrail
+        # Priority 3: Severe Market/Circuit-Breaker Emergency News Exit (checked right after SL/Target)
+        if severe_news_halt:
+            return "NEWS_RISK_EMERGENCY_EXIT"
+        # Priority 4: Holding Theta Decay Guardrail (respects trailing_activated)
         if decay_eval["should_exit_for_decay"]:
             self.log_thought("WARN", "THETA-GUARD", decay_eval["decay_exit_reason"])
             return decay_eval["decay_exit_reason"].split(":")[0]
