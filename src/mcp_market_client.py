@@ -122,13 +122,17 @@ class NseBseMcpClient:
 
         dist_entry = self.local_repo_dir / "dist" / "index.js"
         node_bin = shutil.which("node")
+        mcp_bin = shutil.which("nse-bse-mcp")
         npx_bin = shutil.which("npx")
 
         if dist_entry.exists() and node_bin:
             cmd = [node_bin, str(dist_entry)]
             cwd = str(self.local_repo_dir)
+        elif mcp_bin:
+            cmd = [mcp_bin]
+            cwd = None
         elif npx_bin:
-            cmd = [npx_bin, "-y", "nse-bse-mcp"]
+            cmd = [npx_bin, "-y", "nse-bse-mcp@0.1.5"]
             cwd = None
         else:
             return False

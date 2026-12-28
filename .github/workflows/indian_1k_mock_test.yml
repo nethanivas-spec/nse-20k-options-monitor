@@ -24,9 +24,9 @@ concurrency:
 
 jobs:
   morning_session:
-    name: NSE Options Morning Session (09:00 - 12:25 IST)
+    name: NSE Options Morning Session (08:35 - 12:25 IST)
     runs-on: ubuntu-latest
-    timeout-minutes: 235
+    timeout-minutes: 265
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,7 +93,7 @@ jobs:
     needs: morning_session
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event.inputs.mode == 'session') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 225
+    timeout-minutes: 240
     steps:
       - name: Checkout latest morning encrypted ledger
         uses: actions/checkout@v4
