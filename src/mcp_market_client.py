@@ -85,6 +85,8 @@ class NseBseMcpClient:
         self._proc: Optional[subprocess.Popen] = None
         self._req_id = 0
         self._lot_cache: Dict[str, int] = dict(DEFAULT_NSE_LOTS)
+        self._nse_http: Optional[requests.Session] = None
+        self._nse_cookie_ts: float = 0.0
 
         if auto_start:
             self.ensure_server_running()
@@ -399,9 +401,95 @@ class NseBseMcpClient:
     # NSE Option Chain V3 Pull (`nse_get_expiry_dates` + `nse_filtered_option_chain` + `nse_compile_option_chain`)
     # ------------------------------------------------------------------
 
+    def _fetch_live_nse_v3_chain(self, expiry: str) -> Optional[Tuple[Dict[str, Any], str]]:
+        """
+        Multi-tier live NSE NIFTY V3 Option Chain fetcher:
+          Tier 1: `nse-bse-mcp` `nse_filtered_option_chain` with adaptive `strike_range`
+                  (works around `nse-bse-api` computing `strikeInterval = sortedStrikes[1] - sortedStrikes[0] = 500..1000`,
+                   which caused `strike_range=10` to return 179 strikes > 3,500 words and hit MCP metadata truncation).
+          Tier 2: Direct cookie-primed Python `requests.Session` against NSE `/api/option-chain-v3`
+                  (survives MCP subprocess restarts or JSON truncation).
+        """
+        # Tier 1: Adaptive `nse_filtered_option_chain` via `nse-bse-mcp`
+        for sr in (1, 0.35, 8):
+            try:
+                filtered = self.call_tool(
+                    "nse_filtered_option_chain",
+                    {"symbol": "NIFTY", "expiry": expiry, "strike_range": sr},
+                )
+                if not isinstance(filtered, dict):
+                    continue
+                if "_metadata" in filtered:
+                    # Exceeded 3,500-word cap (far-OTM step >= 2000); next loop tries 0.35
+                    continue
+                rows = filtered.get("data")
+                if isinstance(rows, list):
+                    if len(rows) < 9 and sr != 8:
+                        # Far-OTM step was 50/100; jump to sr=8
+                        continue
+                    if len(rows) >= 5:
+                        return filtered, "nse-bse-mcp (NSE V3 Live Option Chain)"
+            except Exception as exc:
+                print(f"[MCP-WARN] Tier-1 nse_filtered_option_chain (sr={sr}) failed: {exc}", flush=True)
+                break
+
+        # Tier 2: Direct cookie-primed Python HTTP client against NSE `/api/option-chain-v3`
+        try:
+            now_ts = time.time()
+            if self._nse_http is None or (now_ts - self._nse_cookie_ts > 240.0):
+                sess = requests.Session()
+                sess.headers.update(
+                    {
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        ),
+                        "Accept": "application/json, text/plain, */*",
+                        "Accept-Language": "en-US,en;q=0.9",
+                        "Referer": "https://www.nseindia.com/option-chain",
+                    }
+                )
+                sess.get("https://www.nseindia.com/option-chain", timeout=10)
+                self._nse_http = sess
+                self._nse_cookie_ts = now_ts
+
+            resp = self._nse_http.get(
+                "https://www.nseindia.com/api/option-chain-v3",
+                params={"type": "Indices", "symbol": "NIFTY", "expiry": expiry},
+                timeout=12,
+            )
+            if resp.status_code in (401, 403):
+                self._nse_cookie_ts = 0.0
+            resp.raise_for_status()
+            raw = resp.json()
+            rec = raw.get("records") or {}
+            all_rows = rec.get("data") or []
+            underlying = float(rec.get("underlyingValue") or 0.0)
+            if underlying > 8000 and len(all_rows) >= 5:
+                atm = float(50 * round(underlying / 50.0))
+                near_rows = [
+                    r for r in all_rows
+                    if abs(float(r.get("strikePrice") or 0) - atm) <= 750.0
+                ]
+                if len(near_rows) >= 5:
+                    return (
+                        {
+                            "symbol": "NIFTY",
+                            "underlyingValue": underlying,
+                            "atmStrike": atm,
+                            "timestamp": rec.get("timestamp", ""),
+                            "data": near_rows,
+                        },
+                        "Direct NSE V3 Live Option Chain (Cookie-Primed)",
+                    )
+        except Exception as exc:
+            print(f"[MCP-WARN] Tier-2 Direct NSE V3 Option Chain failed: {exc}", flush=True)
+
+        return None
+
     def get_nifty_option_chain_bundle(self, spot_hint: Optional[float] = None, vix_hint: Optional[float] = None) -> Dict[str, Any]:
         """
-        Pulls live NSE NIFTY Option Chain via `nse-bse-mcp` V3 tools.
+        Pulls live NSE NIFTY Option Chain via 3-tier `nse-bse-mcp` + Direct NSE V3 + Spot/VIX fallback.
         Smart Expiry Rule: If nearest expiry is TODAY and IST >= 13:30 (severe 0-DTE afternoon decay),
         automatically rolls to the next weekly expiry!
         """
@@ -432,72 +520,67 @@ class NseBseMcpClient:
 
         lot_size = self.get_lot_size("NIFTY")
 
-        # Primary: Pull live NSE V3 Option Chain via single compact `nse_filtered_option_chain` call
-        # (Avoids 3,500-word response-limiter metadata truncation and back-to-back /option-chain-v3 WAF blocks)
-        try:
-            filtered = self.call_tool(
-                "nse_filtered_option_chain",
-                {"symbol": "NIFTY", "expiry": selected_expiry, "strike_range": 10},
-            )
-            if isinstance(filtered, dict) and isinstance(filtered.get("data"), list) and len(filtered["data"]) >= 5:
-                underlying = float(filtered.get("underlyingValue") or spot_hint or 0)
-                atm = float(filtered.get("atmStrike") or (50 * round(underlying / 50)))
-                strikes_out = []
-                for row in filtered["data"]:
-                    ce = row.get("CE") or {}
-                    pe = row.get("PE") or {}
-                    strikes_out.append(
-                        {
-                            "strike": float(row["strikePrice"]),
-                            "ce_ltp": float(ce.get("lastPrice") or 0.0),
-                            "ce_chg": float(ce.get("change") or 0.0),
-                            "ce_oi": int(ce.get("openInterest") or 0),
-                            "ce_oi_chg": int(ce.get("changeinOpenInterest") or 0),
-                            "ce_iv": float(ce.get("impliedVolatility") or vix_hint or 14.0),
-                            "ce_vol": int(ce.get("totalTradedVolume") or 0),
-                            "pe_ltp": float(pe.get("lastPrice") or 0.0),
-                            "pe_chg": float(pe.get("change") or 0.0),
-                            "pe_oi": int(pe.get("openInterest") or 0),
-                            "pe_oi_chg": int(pe.get("changeinOpenInterest") or 0),
-                            "pe_iv": float(pe.get("impliedVolatility") or vix_hint or 14.0),
-                            "pe_vol": int(pe.get("totalTradedVolume") or 0),
-                        }
-                    )
-                tot_ce_oi = sum(s["ce_oi"] for s in strikes_out)
-                tot_pe_oi = sum(s["pe_oi"] for s in strikes_out)
-                pcr = round(tot_pe_oi / max(1, tot_ce_oi), 2) if (tot_ce_oi + tot_pe_oi) > 0 else 1.0
-                call_wall = max(strikes_out, key=lambda s: s["ce_oi"])["strike"] if strikes_out else (atm + 200)
-                put_floor = max(strikes_out, key=lambda s: s["pe_oi"])["strike"] if strikes_out else (atm - 200)
-                best_pain_strike = atm
-                best_pain_loss = None
-                for cand in strikes_out:
-                    ks = cand["strike"]
-                    loss = sum(
-                        max(0.0, ks - s["strike"]) * s["ce_oi"] + max(0.0, s["strike"] - ks) * s["pe_oi"]
-                        for s in strikes_out
-                    )
-                    if best_pain_loss is None or loss < best_pain_loss:
-                        best_pain_loss = loss
-                        best_pain_strike = ks
-                # Keep central 13 strikes around ATM for clean UI & candidate scan
-                strikes_central = sorted(strikes_out, key=lambda s: abs(s["strike"] - atm))[:13]
-                strikes_central.sort(key=lambda s: s["strike"])
-                return {
-                    "symbol": "NIFTY",
-                    "underlying": round(underlying, 2),
-                    "expiry": selected_expiry,
-                    "all_expiries": expiries[:4],
-                    "lot_size": lot_size,
-                    "atm_strike": atm,
-                    "pcr": pcr,
-                    "max_pain": float(best_pain_strike),
-                    "call_oi_wall": float(call_wall),
-                    "put_oi_floor": float(put_floor),
-                    "strikes": strikes_central,
-                    "source": "nse-bse-mcp (NSE V3 Option Chain)",
-                }
-        except Exception as exc:
-            print(f"[MCP-WARN] nse_filtered_option_chain fallback triggered: {exc}", flush=True)
+        # Tier 1 & Tier 2: Pull live NSE V3 Option Chain
+        live_res = self._fetch_live_nse_v3_chain(selected_expiry)
+        if live_res is not None:
+            filtered, src_label = live_res
+            underlying = float(filtered.get("underlyingValue") or spot_hint or 0)
+            atm = float(filtered.get("atmStrike") or (50 * round(underlying / 50)))
+            strikes_out = []
+            for row in filtered["data"]:
+                ce = row.get("CE") or {}
+                pe = row.get("PE") or {}
+                strikes_out.append(
+                    {
+                        "strike": float(row["strikePrice"]),
+                        "ce_ltp": float(ce.get("lastPrice") or 0.0),
+                        "ce_chg": float(ce.get("change") or 0.0),
+                        "ce_oi": int(round(float(ce.get("openInterest") or 0))),
+                        "ce_oi_chg": int(round(float(ce.get("changeinOpenInterest") or 0))),
+                        "ce_iv": float(ce.get("impliedVolatility") or vix_hint or 14.0),
+                        "ce_vol": int(round(float(ce.get("totalTradedVolume") or 0))),
+                        "pe_ltp": float(pe.get("lastPrice") or 0.0),
+                        "pe_chg": float(pe.get("change") or 0.0),
+                        "pe_oi": int(round(float(pe.get("openInterest") or 0))),
+                        "pe_oi_chg": int(round(float(pe.get("changeinOpenInterest") or 0))),
+                        "pe_iv": float(pe.get("impliedVolatility") or vix_hint or 14.0),
+                        "pe_vol": int(round(float(pe.get("totalTradedVolume") or 0))),
+                    }
+                )
+            tot_ce_oi = sum(s["ce_oi"] for s in strikes_out)
+            tot_pe_oi = sum(s["pe_oi"] for s in strikes_out)
+            pcr = round(tot_pe_oi / max(1, tot_ce_oi), 2) if (tot_ce_oi + tot_pe_oi) > 0 else 1.0
+            call_wall = max(strikes_out, key=lambda s: s["ce_oi"])["strike"] if strikes_out else (atm + 200)
+            put_floor = max(strikes_out, key=lambda s: s["pe_oi"])["strike"] if strikes_out else (atm - 200)
+            best_pain_strike = atm
+            best_pain_loss = None
+            for cand in strikes_out:
+                ks = cand["strike"]
+                loss = sum(
+                    max(0.0, ks - s["strike"]) * s["ce_oi"] + max(0.0, s["strike"] - ks) * s["pe_oi"]
+                    for s in strikes_out
+                )
+                if best_pain_loss is None or loss < best_pain_loss:
+                    best_pain_loss = loss
+                    best_pain_strike = ks
+            # Keep central 13 strikes around ATM (50-pt NIFTY intervals) for clean UI & candidate scan
+            strikes_central = sorted(strikes_out, key=lambda s: abs(s["strike"] - atm))[:13]
+            strikes_central.sort(key=lambda s: s["strike"])
+            return {
+                "symbol": "NIFTY",
+                "underlying": round(underlying, 2),
+                "expiry": selected_expiry,
+                "chain_timestamp": str(filtered.get("timestamp") or ""),
+                "all_expiries": expiries[:4],
+                "lot_size": lot_size,
+                "atm_strike": atm,
+                "pcr": pcr,
+                "max_pain": float(best_pain_strike),
+                "call_oi_wall": float(call_wall),
+                "put_oi_floor": float(put_floor),
+                "strikes": strikes_central,
+                "source": src_label,
+            }
 
         # Cloud-IP Fallback: Calibrate Black-Scholes strikes directly from live NIFTY 50 Spot + Live India VIX
         spot = float(spot_hint or 24000.0)
@@ -555,21 +638,16 @@ class NseBseMcpClient:
     ) -> Tuple[float, float]:
         """Returns (live_premium, live_iv_pct) for an open held NIFTY option contract."""
         opt = option_type.upper()
-        try:
-            filtered = self.call_tool(
-                "nse_filtered_option_chain",
-                {"symbol": "NIFTY", "expiry": expiry, "strike_range": 10},
-            )
-            if isinstance(filtered, dict) and isinstance(filtered.get("data"), list):
-                for row in filtered["data"]:
-                    if abs(float(row["strikePrice"]) - float(strike)) < 0.5:
-                        leg = row.get(opt) or {}
-                        ltp = float(leg.get("lastPrice") or 0.0)
-                        iv = float(leg.get("impliedVolatility") or vix_hint or 14.5)
-                        if ltp > 0:
-                            return round(ltp, 2), round(iv, 2)
-        except Exception:
-            pass
+        live_res = self._fetch_live_nse_v3_chain(expiry)
+        if live_res is not None:
+            filtered, _ = live_res
+            for row in filtered.get("data") or []:
+                if abs(float(row.get("strikePrice") or 0) - float(strike)) < 0.5:
+                    leg = row.get(opt) or {}
+                    ltp = float(leg.get("lastPrice") or 0.0)
+                    iv = float(leg.get("impliedVolatility") or vix_hint or 14.5)
+                    if ltp > 0:
+                        return round(ltp, 2), round(iv, 2)
 
         # Fallback: mark-to-market via live spot + live India VIX Black-Scholes
         now = datetime.now(IST)
