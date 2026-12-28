@@ -396,35 +396,71 @@ class NseOptionsOrchestrator:
             self.ledger.update_pipeline_stage("stage_5_action", "DONE_TODAY", final_reason)
         elif evaluation["action"] == "BUY" and evaluation.get("candidate") and chain.get("entry_eligible", True) and not chain.get("is_synthetic", False):
             c = evaluation["candidate"]
-            pos = self.ledger.open_option_buy(
-                underlying=c["underlying"],
+            orig_prem = float(c["ltp"])
+            fresh_prem, fresh_iv, used_synth_requote = self.mcp.lookup_specific_option_quote(
                 expiry=c["expiry"],
                 strike=float(c["strike"]),
                 option_type=c["option_type"],
-                lot_size=int(c["lot_size"]),
-                lots=int(c["lots"]),
-                premium=float(c["ltp"]),
-                spot=float(spot_info["nifty50"]),
-                iv_pct=float(c["iv_pct"]),
-                stop_loss_premium=float(evaluation["sl_premium"]),
-                target_premium=float(evaluation["target_premium"]),
-                ml_confidence=float(c["ml_win_prob"]),
-                finbert_sentiment=news_check["sentiment"],
-                finbert_score=float(news_check["score"]),
-                ai_thesis=evaluation["reason"],
-                llm_model_used=str(evaluation.get("llm_model_used") or "quant_rule"),
-                fallback_reason=str(evaluation.get("fallback_reason") or "none"),
+                spot_hint=float(spot_info["nifty50"]),
+                contract_iv_hint=float(c["iv_pct"]),
             )
-            if pos:
-                self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
-                final_gate = "EXECUTED_BUY"
-                final_reason = f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f})."
-                self.ledger.update_pipeline_stage("stage_5_action", "EXECUTED_BUY", final_reason)
-                force_push_now = True
-            else:
+            drift_pct = abs(fresh_prem - orig_prem) / max(0.05, orig_prem)
+            if used_synth_requote:
+                final_gate = "REQUOTE_SYNTHETIC_REJECTED"
+                final_reason = f"REQUOTE ABORT: {c['contract']} returned Black-Scholes fallback on pre-buy re-quote."
                 self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
                 self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
-                self.ledger.log_thought("INFO", "EVAL", final_reason)
+                self.ledger.log_thought("WARN", "REQUOTE", final_reason)
+            elif drift_pct > 0.015:
+                final_gate = "REQUOTE_DRIFT_ABORT"
+                final_reason = (
+                    f"REQUOTE ABORT: {c['contract']} drifted {drift_pct*100:.2f}% (>1.5% limit: "
+                    f"₹{orig_prem:.2f} -> ₹{fresh_prem:.2f})."
+                )
+                self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+                self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
+                self.ledger.log_thought("WARN", "REQUOTE", final_reason)
+            else:
+                new_lots = self.ledger.max_affordable_lots(fresh_prem, int(c["lot_size"]))
+                if new_lots <= 0:
+                    final_gate = "REQUOTE_RISK_BUDGET_ABORT"
+                    final_reason = f"REQUOTE ABORT: {c['contract']} @ ₹{fresh_prem:.2f} exceeds ₹1,150 risk budget."
+                    self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+                    self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
+                    self.ledger.log_thought("WARN", "REQUOTE", final_reason)
+                else:
+                    slipped_entry = round(fresh_prem * 1.005, 2)
+                    new_sl = round(slipped_entry * 0.82, 2)
+                    new_tg = round(slipped_entry * 1.32, 2)
+                    pos = self.ledger.open_option_buy(
+                        underlying=c["underlying"],
+                        expiry=c["expiry"],
+                        strike=float(c["strike"]),
+                        option_type=c["option_type"],
+                        lot_size=int(c["lot_size"]),
+                        lots=int(new_lots),
+                        premium=float(fresh_prem),
+                        spot=float(spot_info["nifty50"]),
+                        iv_pct=float(fresh_iv),
+                        stop_loss_premium=float(new_sl),
+                        target_premium=float(new_tg),
+                        ml_confidence=float(c["ml_win_prob"]),
+                        finbert_sentiment=news_check["sentiment"],
+                        finbert_score=float(news_check["score"]),
+                        ai_thesis=evaluation["reason"],
+                        llm_model_used=str(evaluation.get("llm_model_used") or "quant_rule"),
+                        fallback_reason=str(evaluation.get("fallback_reason") or "none"),
+                    )
+                    if pos:
+                        self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
+                        final_gate = "EXECUTED_BUY"
+                        final_reason = f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f})."
+                        self.ledger.update_pipeline_stage("stage_5_action", "EXECUTED_BUY", final_reason)
+                        force_push_now = True
+                    else:
+                        self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+                        self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
+                        self.ledger.log_thought("INFO", "EVAL", final_reason)
         else:
             self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
             self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
@@ -448,6 +484,8 @@ class NseOptionsOrchestrator:
                     "time_ist": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
                     "ce_score": research.get("ce_score"),
                     "pe_score": research.get("pe_score"),
+                    "lgbm_prior_ce": research.get("lgbm_prior_ce"),
+                    "lgbm_prior_pe": research.get("lgbm_prior_pe"),
                     "bias": research.get("bias"),
                     "gate": final_gate,
                     "reason": final_reason,

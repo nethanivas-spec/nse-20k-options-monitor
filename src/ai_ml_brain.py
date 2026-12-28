@@ -250,8 +250,9 @@ class NseOptionsBrain:
         lot_size = int(chain_bundle["lot_size"])
         is_synthetic_chain = bool(chain_bundle.get("is_synthetic", False))
 
-        prior_ce = self.daily_prior_ce
-        prior_pe = self.daily_prior_pe
+        # Neutralize LightGBM prior in live decisions (0.50); computed LightGBM values are logged only
+        prior_ce = 0.50
+        prior_pe = 0.50
 
         vwap_diff_pct = ((spot - vwap) / vwap) * 100.0 if vwap > 0 else 0.0
         hw_tot_raw = spot_info.get("heavyweights_total")
@@ -450,6 +451,8 @@ class NseOptionsBrain:
             "bias": bias,
             "ce_score": round(ce_score, 4),
             "pe_score": round(pe_score, 4),
+            "lgbm_prior_ce": round(self.daily_prior_ce, 4),
+            "lgbm_prior_pe": round(self.daily_prior_pe, 4),
             "vwap_diff_pct": round(vwap_diff_pct, 2),
             "entry_eligible": bool(chain_bundle.get("entry_eligible", not chain_bundle.get("is_synthetic", False))),
             "entry_block_reason": str(chain_bundle.get("entry_block_reason") or ""),
