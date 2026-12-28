@@ -660,9 +660,83 @@ class NseOptionsBrain:
         )
 
         if gemini_key:
+            # Tier 1: Gemini Decisions API (single prefill pass, 0 output tokens, calibrated probabilities)
+            decision_errors: List[str] = []
+            for decision_model in ("gemini-decision-2", "gemini-decision-1"):
+                try:
+                    d_resp = requests.post(
+                        "https://generativelanguage.googleapis.com/v1beta/decisions",
+                        headers={
+                            "x-goog-api-key": gemini_key,
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": decision_model,
+                            "input": prompt,
+                            "questions": {
+                                "trade_action": {
+                                    "type": "choice",
+                                    "instructions": "Should this long NIFTY option setup be executed right now given fees, slippage, Theta decay, and confluence?",
+                                    "criteria": {
+                                        "BUY": "Clear directional edge with Delta and momentum strong enough to outpace Theta decay, 1% slippage, and fees.",
+                                        "WAIT": "Marginal edge, excessive Theta burn, conflicting news, or risk of intraday reversal.",
+                                    },
+                                },
+                                "theta_justified": {
+                                    "type": "noul",
+                                    "instructions": "Does the directional momentum and Delta justify holding this option's hourly Theta decay?",
+                                },
+                                "primary_factor": {
+                                    "type": "choice",
+                                    "instructions": "What is the single most decisive factor in this evaluation?",
+                                    "criteria": {
+                                        "CLEAN_SETUP": "Strong aligned flow, liquidity, and favorable net R:R.",
+                                        "THETA_RISK": "Hourly/daily Theta decay is too steep relative to remaining edge.",
+                                        "WEAK_FLOW": "Insufficient OI/PCR or intraday momentum conviction.",
+                                        "NEWS_CONFLICT": "Adverse or conflicting news backdrop.",
+                                    },
+                                },
+                            },
+                        },
+                        timeout=10,
+                    )
+                    if d_resp.status_code != 200:
+                        decision_errors.append(f"{decision_model}:HTTP_{d_resp.status_code}")
+                        continue
+                    answers = d_resp.json().get("answers") or {}
+                    t_ans = answers.get("trade_action") or {}
+                    th_ans = answers.get("theta_justified") or {}
+                    f_ans = answers.get("primary_factor") or {}
+
+                    choice = str(t_ans.get("choice", "WAIT")).upper()
+                    buy_prob = float((t_ans.get("probabilities") or {}).get("BUY", 0.0))
+                    conf = float(t_ans.get("confidence", 0.0))
+                    theta_ok_prob = float(th_ans.get("noul", 0.0))
+                    factor = str(f_ans.get("choice", "CLEAN_SETUP"))
+
+                    act = "BUY" if (choice == "BUY" and buy_prob >= 0.55 and theta_ok_prob >= 0.50 and net_reward > 250.0 and rr_ratio >= 1.35) else "WAIT"
+                    self.active_stack_label = f"LightGBM + FinBERT + {decision_model} + BSM Theta"
+                    fb_note = "; ".join(decision_errors) if decision_errors else "none"
+                    return {
+                        "action": act,
+                        "candidate": top,
+                        "gate": "APPROVED" if act == "BUY" else f"DECISION_{factor}",
+                        "llm_model_used": decision_model,
+                        "fallback_reason": fb_note,
+                        "sl_premium": sl_prem,
+                        "target_premium": tg_prem,
+                        "reason": (
+                            f"[{self.active_stack_label}] {act} | P(BUY)={buy_prob:.2f} (conf={conf:.2f}), "
+                            f"P(ThetaOK)={theta_ok_prob:.2f}, factor={factor}"
+                        ),
+                    }
+                except Exception as exc:
+                    decision_errors.append(f"{decision_model}:{type(exc).__name__}")
+                    continue
+
+            # Tier 2 fallback: standard generateContent Flash models
             raw_chain = [
                 os.environ.get("GEMINI_MODEL", "").strip(),
-                "gemini-3.8-flash",
                 "gemini-3.5-flash",
                 "gemini-3.5-flash-lite",
             ]
@@ -671,7 +745,7 @@ class NseOptionsBrain:
                 if m_id and m_id not in model_chain:
                     model_chain.append(m_id)
 
-            fallback_errors: List[str] = []
+            fallback_errors: List[str] = list(decision_errors)
             for gemini_model in model_chain:
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
