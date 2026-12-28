@@ -303,6 +303,21 @@ class GrowwOptionsLedger:
         )
         del rejected[60:]
 
+    def append_cycle_log(self, record: Dict[str, Any], date_str: Optional[str] = None) -> None:
+        """Appends one flat-market cycle record to encrypted `data/cycles/YYYY-MM-DD.enc` without truncation."""
+        if not self.passcode:
+            return
+        d = date_str or today_ist_str()
+        cycle_path = self.state_dir / "cycles" / f"{d}.enc"
+        cycle_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: Dict[str, Any] = {"date": d, "cycles": []}
+        if cycle_path.exists():
+            loaded = load_encrypted_json(cycle_path, self.passcode)
+            if isinstance(loaded, dict) and isinstance(loaded.get("cycles"), list):
+                existing = loaded
+        existing["cycles"].append(record)
+        save_encrypted_json(existing, self.passcode, cycle_path)
+
     def register_trading_session(self, date_str: Optional[str] = None) -> bool:
         d = date_str or today_ist_str()
         sessions: List[str] = self.state.setdefault("sessions_participated", [])

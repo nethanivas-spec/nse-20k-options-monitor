@@ -328,8 +328,36 @@ class NseOptionsBrain:
             bias = "BEARISH_PE"
 
         candidates: List[Dict[str, Any]] = []
+        strike_rejections: List[Dict[str, Any]] = []
+        atm_quote: Dict[str, Any] = {
+            "dte_days": None,
+            "atm_ce_premium": None,
+            "atm_pe_premium": None,
+            "atm_ce_delta": None,
+            "atm_pe_delta": None,
+            "atm_ce_bid": None,
+            "atm_ce_ask": None,
+            "atm_pe_bid": None,
+            "atm_pe_ask": None,
+        }
         for s in chain_bundle["strikes"]:
             k = float(s["strike"])
+            if abs(k - atm) < 0.5:
+                atm_quote["atm_ce_premium"] = float(s.get("ce_ltp") or 0.0)
+                atm_quote["atm_pe_premium"] = float(s.get("pe_ltp") or 0.0)
+                atm_quote["atm_ce_bid"] = s.get("ce_bid")
+                atm_quote["atm_ce_ask"] = s.get("ce_ask")
+                atm_quote["atm_pe_bid"] = s.get("pe_bid")
+                atm_quote["atm_pe_ask"] = s.get("pe_ask")
+                for _ot, _dk, _pk, _ik in (
+                    ("CE", "atm_ce_delta", "ce_ltp", "ce_iv"),
+                    ("PE", "atm_pe_delta", "pe_ltp", "pe_iv"),
+                ):
+                    _p = float(s.get(_pk) or 0.0)
+                    if _p > 0:
+                        _dec = analyze_option_decay(spot=spot, strike=k, premium=_p, qty=lot_size, expiry_str=expiry, opt_type=_ot, iv_pct=float(s.get(_ik) or vix))
+                        atm_quote[_dk] = _dec.delta
+                        atm_quote["dte_days"] = _dec.dte_days
             if abs(k - atm) > 150:
                 continue
             for opt_type, dir_conf in (("CE", ce_score), ("PE", pe_score)):
@@ -338,13 +366,17 @@ class NseOptionsBrain:
                 oi_val = int(s["ce_oi"] if opt_type == "CE" else s["pe_oi"])
                 vol_val = int(s.get("ce_vol" if opt_type == "CE" else "pe_vol") or 0)
                 if prem < 45.0:
+                    strike_rejections.append({"strike": k, "option_type": opt_type, "reason": "premium"})
                     continue
                 # Minimum liquidity gate on live NSE option chains (skip illiquid off-round / next-week strikes)
                 if not is_synthetic_chain and (oi_val < MIN_LIVE_STRIKE_OI or vol_val < MIN_LIVE_STRIKE_VOL):
+                    rej_r = "oi" if oi_val < MIN_LIVE_STRIKE_OI else "volume"
+                    strike_rejections.append({"strike": k, "option_type": opt_type, "reason": rej_r})
                     continue
 
                 lots = ledger_max_lots_fn(prem, lot_size)
                 if lots <= 0:
+                    strike_rejections.append({"strike": k, "option_type": opt_type, "reason": "risk_budget"})
                     continue
                 qty = lots * lot_size
 
@@ -418,6 +450,8 @@ class NseOptionsBrain:
             "is_synthetic_chain": bool(chain_bundle.get("is_synthetic", False)),
             "is_stale_chain": bool(chain_bundle.get("is_stale", False)),
             "candidates": candidates,
+            "strike_rejections": strike_rejections,
+            "atm_quote": atm_quote,
             "summary": summary,
         }
 

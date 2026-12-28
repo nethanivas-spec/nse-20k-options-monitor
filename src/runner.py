@@ -58,6 +58,9 @@ def git_sync_encrypted_state(repo_root: Path, commit_msg: str) -> bool:
             enc_led.write_bytes(led_bytes)
 
         subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
+        cycles_dir = repo_root / "data" / "cycles"
+        if cycles_dir.exists():
+            subprocess.run(["git", "add", "data/cycles"], cwd=repo_root, check=False)
         diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
         if diff.returncode == 0:
             return False
@@ -409,6 +412,32 @@ class NseOptionsOrchestrator:
                 gate=str(evaluation.get("gate") or "STAGE4_WAIT"),
                 reason=str(evaluation["reason"]),
             )
+
+        try:
+            aq = research.get("atm_quote") or {}
+            self.ledger.append_cycle_log(
+                {
+                    "time_ist": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+                    "ce_score": research.get("ce_score"),
+                    "pe_score": research.get("pe_score"),
+                    "bias": research.get("bias"),
+                    "gate": evaluation.get("gate") or s4_status,
+                    "reason": evaluation.get("reason"),
+                    "expiry": chain.get("expiry"),
+                    "dte_days": aq.get("dte_days"),
+                    "atm_ce_premium": aq.get("atm_ce_premium"),
+                    "atm_pe_premium": aq.get("atm_pe_premium"),
+                    "atm_ce_delta": aq.get("atm_ce_delta"),
+                    "atm_pe_delta": aq.get("atm_pe_delta"),
+                    "atm_ce_bid": aq.get("atm_ce_bid"),
+                    "atm_ce_ask": aq.get("atm_ce_ask"),
+                    "atm_pe_bid": aq.get("atm_pe_bid"),
+                    "atm_pe_ask": aq.get("atm_pe_ask"),
+                    "strike_rejections": research.get("strike_rejections") or [],
+                }
+            )
+        except Exception as exc:
+            print(f"[CYCLE-LOG-WARN] {exc}", flush=True)
 
         self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
         self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", evaluation["reason"])
