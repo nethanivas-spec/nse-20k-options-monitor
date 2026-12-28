@@ -65,6 +65,7 @@ jobs:
           MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TZ: Asia/Kolkata
+          PYTHONUNBUFFERED: "1"
         run: |
           RUN_MODE="${{ github.event.inputs.mode || 'session' }}"
           python -m src.runner --mode "$RUN_MODE" --until-ist 12:25 --llm-mode auto --git-push
@@ -113,5 +114,6 @@ jobs:
           MONITOR_PASSCODE: ${{ secrets.MONITOR_PASSCODE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TZ: Asia/Kolkata
+          PYTHONUNBUFFERED: "1"
         run: |
           python -m src.runner --mode session --until-ist 15:34 --llm-mode auto --git-push

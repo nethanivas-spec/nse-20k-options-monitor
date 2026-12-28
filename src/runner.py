@@ -102,6 +102,7 @@ class NseOptionsOrchestrator:
             vix_hint=spot_info.get("india_vix"),
         )
         ok, verify_msg = self.mcp.verify_pulled_bundle(spot_info, hist_df, chain)
+        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 1] {'PASS' if ok else 'FAIL'}: {verify_msg}", flush=True)
         self.ledger.update_pipeline_stage("stage_1_pull_verify", "PASS" if ok else "FAIL", verify_msg)
 
         if not ok:
