@@ -87,6 +87,8 @@ class NseBseMcpClient:
         self._lot_cache: Dict[str, int] = dict(DEFAULT_NSE_LOTS)
         self._nse_http: Optional[requests.Session] = None
         self._nse_cookie_ts: float = 0.0
+        self._news_cache: List[str] = []
+        self._news_cache_ts: float = 0.0
 
         if auto_start:
             self.ensure_server_running()
@@ -352,7 +354,13 @@ class NseBseMcpClient:
             except Exception:
                 pass
 
-        # 4. Compute Intraday NIFTY 50 VWAP (and fallback Spot/VIX if cloud IP throttled) via 5m `^NSEI`
+        # 4. Compute Volume-Weighted Intraday NIFTY 50 VWAP (via `NIFTYBEES.NS` 5m volume proxy)
+        #    + Intraday 5m Momentum (15m/30m return, Intraday RSI-14, and 09:15-09:30 Opening Range Breakout)
+        info.setdefault("vwap_source", "TypicalPrice-TWAP")
+        info.setdefault("ret_15m_pct", 0.0)
+        info.setdefault("ret_30m_pct", 0.0)
+        info.setdefault("intraday_rsi_14", 50.0)
+        info.setdefault("orb_breakout", "INSIDE_ORB")
         try:
             n_5m = yf.Ticker("^NSEI").history(period="2d", interval="5m")
             if not n_5m.empty:
@@ -361,7 +369,49 @@ class NseBseMcpClient:
                 if day_bars.empty:
                     day_bars = n_5m.tail(30)
                 tp = (day_bars["High"] + day_bars["Low"] + day_bars["Close"]) / 3.0
-                info["nifty_vwap"] = round(float(tp.mean()), 2)
+                vwap_val = float(tp.mean())
+
+                # Volume-weight using NIFTYBEES.NS ETF 5m traded volume (since ^NSEI index reports 0 native volume)
+                try:
+                    bees_5m = yf.Ticker("NIFTYBEES.NS").history(period="2d", interval="5m")
+                    if not bees_5m.empty:
+                        bees_day = bees_5m[bees_5m.index.date == last_day]
+                        common_idx = day_bars.index.intersection(bees_day.index)
+                        if len(common_idx) >= 3:
+                            vols = bees_day.loc[common_idx, "Volume"].clip(lower=0.0)
+                            if float(vols.sum()) > 0:
+                                vwap_val = float((tp.loc[common_idx] * vols).sum() / vols.sum())
+                                info["vwap_source"] = "NIFTYBEES-VolWeighted-VWAP"
+                except Exception:
+                    pass
+
+                info["nifty_vwap"] = round(vwap_val, 2)
+
+                # Intraday 15m / 30m momentum, 5m RSI-14, and 09:15-09:30 Opening Range Breakout (ORB)
+                closes_all = n_5m["Close"].dropna()
+                if len(closes_all) >= 16:
+                    d5 = closes_all.diff()
+                    up5 = d5.clip(lower=0.0).rolling(14).mean().iloc[-1]
+                    dn5 = (-d5.clip(upper=0.0)).rolling(14).mean().iloc[-1]
+                    info["intraday_rsi_14"] = round(100.0 - (100.0 / (1.0 + (float(up5) / max(1e-9, float(dn5))))), 1)
+
+                day_closes = day_bars["Close"].dropna()
+                curr_px = float(info["nifty50"] or (day_closes.iloc[-1] if not day_closes.empty else 0.0))
+                if curr_px > 0 and len(day_closes) >= 4:
+                    p15 = float(day_closes.iloc[-4])
+                    info["ret_15m_pct"] = round(((curr_px - p15) / p15) * 100.0, 3) if p15 > 0 else 0.0
+                if curr_px > 0 and len(day_closes) >= 7:
+                    p30 = float(day_closes.iloc[-7])
+                    info["ret_30m_pct"] = round(((curr_px - p30) / p30) * 100.0, 3) if p30 > 0 else 0.0
+                if curr_px > 0 and len(day_bars) >= 3:
+                    orb_bars = day_bars.iloc[:3]  # 09:15 - 09:30 IST opening range
+                    orb_h = float(orb_bars["High"].max())
+                    orb_l = float(orb_bars["Low"].min())
+                    if curr_px > orb_h * 1.0004:
+                        info["orb_breakout"] = "BULL_ORB"
+                    elif curr_px < orb_l * 0.9996:
+                        info["orb_breakout"] = "BEAR_ORB"
+
                 if not info["nifty50"]:
                     last_c = float(day_bars["Close"].iloc[-1])
                     prev_bars = n_5m[n_5m.index.date < last_day]
@@ -508,12 +558,14 @@ class NseBseMcpClient:
         if not expiries:
             expiries = _next_nse_nifty_expiries(now, count=3)
 
-        # Smart expiry selection (avoid 0-DTE post-13:30 Theta cliff for new entries)
+        # Smart expiry selection: roll off 0-DTE at or after 13:30 IST on expiry day (exact IST clock check)
         selected_expiry = expiries[0]
         try:
             exp0_dt = parse_nse_expiry_ist(expiries[0])
-            dte0 = (exp0_dt - now).total_seconds() / 86400.0
-            if dte0 < 0 or (dte0 <= 0.20 and len(expiries) > 1):
+            past_0dte_1330 = (now.date() > exp0_dt.date()) or (
+                now.date() == exp0_dt.date() and (now.hour, now.minute) >= (13, 30)
+            )
+            if past_0dte_1330 and len(expiries) > 1:
                 selected_expiry = expiries[1]
         except Exception:
             pass
@@ -662,35 +714,67 @@ class NseBseMcpClient:
     # ------------------------------------------------------------------
 
     def get_nse_market_news_headlines(self, days_back: int = 3) -> List[str]:
-        """Pulls latest NSE corporate filings across top NIFTY 50 heavyweights + general market filings."""
+        """
+        Pulls latest material NSE corporate filings across top NIFTY 50 heavyweights + general market filings.
+        Cached for 5 minutes (300s) and stripped of routine compliance boilerplate so FinBERT scores real catalysts.
+        """
+        now_ts = time.time()
+        if self._news_cache_ts > 0 and (now_ts - self._news_cache_ts < 300.0):
+            return list(self._news_cache)
+
+        boilerplate_noise = (
+            "trading window",
+            "loss of share certificate",
+            "duplicate share",
+            "newspaper publication",
+            "newspaper advertisement",
+            "analyst / institutional investor meet",
+            "analyst/institutional investor meet",
+            "schedule of analyst",
+            "intimation of schedule",
+            "esop",
+            "esos",
+            "allotment of equity shares under employee",
+            "postal ballot",
+            "scrutinizer",
+            "iepf",
+            "compliance certificate under reg",
+        )
+
         end_dt = datetime.now()
         start_dt = end_dt - timedelta(days=days_back)
         headlines: List[str] = []
 
-        # Pull general NSE corporate announcements + top 3 heavyweights
+        # Pull general NSE corporate announcements + top 4 heavyweights
         for sym in (None, "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY"):
             try:
                 args: Dict[str, Any] = {
                     "from_date": start_dt.strftime("%Y-%m-%d"),
                     "to_date": end_dt.strftime("%Y-%m-%d"),
-                    "max_items": 4,
+                    "max_items": 5,
                 }
                 if sym:
                     args["symbol"] = sym
                 rows = self.call_tool("nse_corporate_announcements", args)
                 if isinstance(rows, list):
-                    for r in rows[:3]:
+                    for r in rows[:4]:
                         comp = str(r.get("symbol") or r.get("sm_name") or sym or "NSE").strip()
                         desc = str(r.get("desc") or r.get("subject") or "").strip()
                         att = str(r.get("attchmntText") or "").strip()
                         line = f"[{comp}] {desc} - {att}".strip(" -")
+                        low_line = line.lower()
+                        if any(bp in low_line for bp in boilerplate_noise):
+                            continue
                         if len(line) > 12 and line not in headlines:
                             headlines.append(line[:220])
             except Exception:
                 continue
             if len(headlines) >= 8:
                 break
-        return headlines[:8]
+
+        self._news_cache = headlines[:8]
+        self._news_cache_ts = now_ts
+        return list(self._news_cache)
 
     # ------------------------------------------------------------------
     # Stage 1 Verification Gate

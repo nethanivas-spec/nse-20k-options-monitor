@@ -219,6 +219,7 @@ class GrowwOptionsLedger:
                 }
             ],
             "latest_candidates": [],
+            "rejected_setups": [],
             "thought_stream": [
                 {
                     "time_ist": ts,
@@ -267,6 +268,38 @@ class GrowwOptionsLedger:
         ps = self.state.setdefault("pipeline_stages", {})
         ps["last_run_ist"] = now_ist_str()
         ps[stage_key] = {"status": status.upper(), "summary": summary}
+
+    def log_rejected_setup(
+        self,
+        contract: str,
+        bias: str,
+        premium: float,
+        spot: float,
+        win_prob: float,
+        gate: str,
+        reason: str,
+    ) -> None:
+        """Records counterfactual skipped directional setups (deduplicated per 15m IST window)."""
+        dt = now_ist()
+        bucket = f"{dt.strftime('%Y-%m-%d_%H')}:{(dt.minute // 15) * 15:02d}|{contract}|{gate}"
+        rejected: List[Dict[str, Any]] = self.state.setdefault("rejected_setups", [])
+        if any(r.get("dedup_bucket") == bucket for r in rejected[:15]):
+            return
+        rejected.insert(
+            0,
+            {
+                "time_ist": now_ist_str(),
+                "dedup_bucket": bucket,
+                "contract": contract,
+                "bias": bias,
+                "spot_at_reject": round(spot, 2),
+                "raw_premium_at_reject": round(premium, 2),
+                "ml_win_prob": round(win_prob, 4),
+                "gate": gate,
+                "reason": reason,
+            },
+        )
+        del rejected[60:]
 
     def register_trading_session(self, date_str: Optional[str] = None) -> bool:
         d = date_str or today_ist_str()
@@ -378,6 +411,8 @@ class GrowwOptionsLedger:
         finbert_sentiment: str,
         finbert_score: float,
         ai_thesis: str,
+        llm_model_used: str = "quant_rule",
+        fallback_reason: str = "none",
     ) -> Optional[Dict[str, Any]]:
         if self.state.get("open_position") is not None:
             return None
@@ -386,7 +421,10 @@ class GrowwOptionsLedger:
             return None
 
         # Realistic 0.5% bid-ask slippage on market BUY fill
-        premium = round(premium * 1.005, 2)
+        raw_entry_premium = round(premium, 2)
+        premium = round(raw_entry_premium * 1.005, 2)
+        # Hard-clamp SL so risk never exceeds 18% below slipped entry fill
+        stop_loss_premium = round(max(stop_loss_premium, premium * 0.82), 2)
 
         # Exact Market Charges deducted immediately after BUY
         buy_fee = calculate_nse_option_charges(premium, qty, "BUY")
@@ -455,7 +493,12 @@ class GrowwOptionsLedger:
             ai_thesis=ai_thesis,
             decay_status=decay_eval,
         )
-        self.state["open_position"] = asdict(pos)
+        pos_dict = asdict(pos)
+        pos_dict["raw_entry_premium"] = raw_entry_premium
+        pos_dict["pending_peak_premium"] = round(premium, 2)
+        pos_dict["llm_model_used"] = llm_model_used
+        pos_dict["fallback_reason"] = fallback_reason
+        self.state["open_position"] = pos_dict
         self._append_equity_point(f"BUY {contract_sym} ({lots}L={qty}u @ ₹{premium:.2f})")
         self.log_thought(
             "TRADE",
@@ -481,10 +524,28 @@ class GrowwOptionsLedger:
         if not pos or live_premium <= 0:
             return None
 
+        prev_spot = float(pos.get("last_spot") or live_spot)
+        prev_high = float(pos["highest_premium_seen"])
         pos["last_premium"] = round(live_premium, 2)
         pos["last_spot"] = round(live_spot, 2)
-        if live_premium > float(pos["highest_premium_seen"]):
-            pos["highest_premium_seen"] = round(live_premium, 2)
+
+        # Freak-tick filter on `highest_premium_seen`: jumps >6% in a single poll require either
+        # 2 consecutive ticks above `prev_high` OR corroborating Spot move (>=0.08% in option's favor)
+        if live_premium > prev_high:
+            jump_pct = (live_premium - prev_high) / max(1.0, prev_high)
+            spot_move_pct = ((live_spot - prev_spot) / max(1.0, prev_spot)) * 100.0
+            opt_side = str(pos.get("option_type", "CE")).upper()
+            spot_corroborated = (opt_side == "CE" and spot_move_pct >= 0.08) or (
+                opt_side == "PE" and spot_move_pct <= -0.08
+            )
+            two_tick_confirmed = float(pos.get("pending_peak_premium") or 0.0) > prev_high
+            if jump_pct <= 0.06 or spot_corroborated or two_tick_confirmed:
+                pos["highest_premium_seen"] = round(min(live_premium, float(pos.get("pending_peak_premium") or live_premium)) if two_tick_confirmed and jump_pct > 0.06 and not spot_corroborated else live_premium, 2)
+                pos["pending_peak_premium"] = round(live_premium, 2)
+            else:
+                pos["pending_peak_premium"] = round(live_premium, 2)
+        else:
+            pos["pending_peak_premium"] = round(live_premium, 2)
 
         decay_prof = analyze_option_decay(
             spot=live_spot,
@@ -554,7 +615,8 @@ class GrowwOptionsLedger:
         buy_charges = float(pos["buy_market_charges"])
 
         # Realistic 0.5% bid-ask slippage on market SELL fill
-        exit_premium = round(max(0.05, exit_premium * 0.995), 2)
+        raw_exit_premium = round(exit_premium, 2)
+        exit_premium = round(max(0.05, raw_exit_premium * 0.995), 2)
 
         # Exact Market Charges deducted immediately after SELL
         sell_fee = calculate_nse_option_charges(exit_premium, qty, "SELL")
@@ -569,7 +631,8 @@ class GrowwOptionsLedger:
         )
 
         gross_pnl = round((exit_premium - entry_p) * qty, 2)
-        est_slippage_inr = round(((entry_p * 0.005) + (exit_premium * 0.005)) * qty, 2)
+        raw_entry_p = float(pos.get("raw_entry_premium") or round(entry_p / 1.005, 2))
+        est_slippage_inr = round((max(0.0, entry_p - raw_entry_p) + max(0.0, raw_exit_premium - exit_premium)) * qty, 2)
         total_trade_charges = round(buy_charges + sell_fee.total_charges, 2)
         net_pnl = round(gross_pnl - total_trade_charges, 2)
         net_return_pct = round((net_pnl / max(1.0, entry_p * qty)) * 100.0, 2)
@@ -580,6 +643,7 @@ class GrowwOptionsLedger:
 
         closed_record = {
             **pos,
+            "raw_exit_premium": raw_exit_premium,
             "exit_premium": round(exit_premium, 2),
             "exit_spot": round(exit_spot, 2),
             "exit_time_ist": now_ist_str(),

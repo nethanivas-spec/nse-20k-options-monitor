@@ -296,9 +296,12 @@ def evaluate_holding_decay_action(
             f"~₹{est_decay_bled_inr:.0f} ({decay_profile.decay_severity})."
         )
 
-    # Rule 3: Pre-close Overnight Theta Protection (>= 15:05 IST when overnight decay > ₹280 or DTE <= 2.5)
-    elif ist_minutes >= (15 * 60 + 5) and (
-        decay_profile.overnight_decay_est_inr >= 260.0 or decay_profile.dte_days <= 2.5
+    # Rule 3: Pre-close Overnight Theta Protection (>= 15:05 IST when trade is not strongly trending in profit;
+    # profitable runners >= +10% with active trailing SL ride until trailing SL hits or 15:15 mandatory square-off)
+    elif (
+        ist_minutes >= (15 * 60 + 5)
+        and pnl_pct < 10.0
+        and (decay_profile.overnight_decay_est_inr >= 260.0 or decay_profile.dte_days <= 2.5)
     ):
         should_exit_for_decay = True
         exit_reason = (

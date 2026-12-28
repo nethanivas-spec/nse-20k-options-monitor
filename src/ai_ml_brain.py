@@ -51,6 +51,13 @@ SEVERE_RISK_KEYWORDS = (
     "fraud", "sebi ban", "insolvency",
 )
 
+BOILERPLATE_FILING_NOISE = (
+    "trading window", "loss of share certificate", "duplicate share",
+    "newspaper publication", "newspaper advertisement", "investor meet",
+    "analyst meet", "schedule of analyst", "intimation of schedule",
+    "esop", "esos", "postal ballot", "scrutinizer", "compliance certificate",
+)
+
 
 def build_nifty_features(df: pd.DataFrame) -> pd.DataFrame:
     if len(df) < 60:
@@ -109,29 +116,46 @@ class NseOptionsBrain:
         self.llm_mode = llm_mode
         self.ce_model: Optional[lgb.LGBMClassifier] = None
         self.pe_model: Optional[lgb.LGBMClassifier] = None
+        self.ce_base_rate: float = 0.32
+        self.pe_base_rate: float = 0.32
+        self._hist_prior_df: Optional[pd.DataFrame] = None
         self.latest_tech: Dict[str, float] = {}
         self._finbert_pipe = None
+        self._finbert_score_cache: Dict[str, float] = {}
         self._qwen_tokenizer = None
         self._qwen_model = None
-        self.active_stack_label = "LightGBM + FinBERT + Qwen2.5 + BSM Theta Engine"
+        self.active_stack_label = "LightGBM + FinBERT + Gemini/Qwen + BSM Theta Engine"
 
     # ------------------------------------------------------------------
     # Stage 2: Research & Analyze (LightGBM + Option Chain OI + Heavyweights)
     # ------------------------------------------------------------------
 
     def train_nifty_models(self, hist_df: pd.DataFrame) -> str:
-        feat = build_nifty_features(hist_df)
-        if feat.empty:
+        if hist_df is None or len(hist_df) < 60:
             return "LightGBM training skipped (insufficient NIFTY history)"
 
-        last_row = feat[FEATURE_COLS].iloc[-1]
-        self.latest_tech = {k: round(float(last_row[k]), 3) for k in FEATURE_COLS if pd.notna(last_row[k])}
+        # Exclude today's incomplete live daily candle from prior history so daily prior isn't contaminated
+        today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
+        idx_dates = pd.to_datetime(hist_df.index).date
+        prior_raw = hist_df.iloc[[i for i, d in enumerate(idx_dates) if d < today_ist]].copy()
+        if len(prior_raw) < 60:
+            prior_raw = hist_df.iloc[:-1].copy()
 
-        train_df = feat.iloc[:-1].dropna(subset=FEATURE_COLS + ["target_ce", "target_pe"])
+        self._hist_prior_df = prior_raw.tail(90).copy()
+        feat = build_nifty_features(hist_df)
+        if not feat.empty:
+            last_row = feat[FEATURE_COLS].iloc[-1]
+            self.latest_tech = {k: round(float(last_row[k]), 3) for k in FEATURE_COLS if pd.notna(last_row[k])}
+
+        feat_prior = build_nifty_features(prior_raw)
+        train_df = feat_prior.iloc[:-1].dropna(subset=FEATURE_COLS + ["target_ce", "target_pe"])
         if len(train_df) < 80:
             return f"LightGBM warmup ({len(train_df)} rows)"
 
         X = train_df[FEATURE_COLS]
+        self.ce_base_rate = float(np.clip(train_df["target_ce"].mean(), 0.15, 0.50))
+        self.pe_base_rate = float(np.clip(train_df["target_pe"].mean(), 0.15, 0.50))
+
         self.ce_model = lgb.LGBMClassifier(
             n_estimators=80, max_depth=3, num_leaves=7, min_child_samples=30,
             reg_alpha=1.0, reg_lambda=2.0, learning_rate=0.04, random_state=42, verbose=-1
@@ -149,7 +173,31 @@ class NseOptionsBrain:
         else:
             self.pe_model = None
 
-        return f"LightGBM CE/PE models trained on {len(train_df)} NIFTY 50 sessions"
+        return (
+            f"LightGBM CE/PE models trained on {len(train_df)} completed NIFTY 50 sessions "
+            f"(base rates CE={self.ce_base_rate:.2f}, PE={self.pe_base_rate:.2f})"
+        )
+
+    def _refresh_live_daily_tech(self, spot_info: Dict[str, Any]) -> None:
+        """Recomputes live daily technical indicators every cycle using live Spot/Open/High/Low."""
+        if self._hist_prior_df is None or len(self._hist_prior_df) < 55:
+            return
+        spot = float(spot_info.get("nifty50") or 0.0)
+        if spot <= 0:
+            return
+        o = float(spot_info.get("nifty_open") or spot)
+        h = max(spot, o, float(spot_info.get("nifty_high") or spot))
+        l = min(spot, o, float(spot_info.get("nifty_low") or spot))
+        live_bar = pd.DataFrame(
+            [{"Open": o, "High": h, "Low": l, "Close": spot, "Volume": 0.0}],
+            index=[pd.Timestamp.now(tz=self._hist_prior_df.index.tz)],
+        )
+        merged = pd.concat([self._hist_prior_df, live_bar])
+        feat = build_nifty_features(merged)
+        if not feat.empty:
+            last_row = feat[FEATURE_COLS].iloc[-1]
+            if all(pd.notna(last_row[k]) for k in FEATURE_COLS):
+                self.latest_tech = {k: round(float(last_row[k]), 3) for k in FEATURE_COLS}
 
     def research_and_rank_strikes(
         self,
@@ -158,8 +206,9 @@ class NseOptionsBrain:
         ledger_max_lots_fn: Any,
     ) -> Dict[str, Any]:
         """
-        Stage 2: Combines NIFTY 50 LightGBM probabilities, Spot vs VWAP, PCR, Max Pain,
-        Call/Put OI walls, and Heavyweight Breadth to determine directional bias & rank strikes.
+        Stage 2: Combines 35% Daily LightGBM Regime Prior (updated live) + 65% Intraday Confluence
+        (Volume-Weighted VWAP, 09:15-09:30 ORB, 15m/30m 5m-momentum, Option Chain PCR/OI, Heavyweights)
+        and ranks strikes without double-penalizing directional win probability for Theta.
         """
         spot = float(spot_info["nifty50"])
         vwap = float(spot_info.get("nifty_vwap") or spot)
@@ -170,60 +219,102 @@ class NseOptionsBrain:
         expiry = chain_bundle["expiry"]
         lot_size = int(chain_bundle["lot_size"])
 
-        # Base ML probabilities
-        p_ce = 0.48
-        p_pe = 0.48
+        # Refresh daily technical vector with live intraday Spot/High/Low
+        self._refresh_live_daily_tech(spot_info)
+
+        # 1. Daily LightGBM Regime Prior (normalized against empirical base rate so average day = 0.50)
+        prior_ce = 0.50
+        prior_pe = 0.50
         if self.latest_tech and len(self.latest_tech) == len(FEATURE_COLS):
             x_now = pd.DataFrame([self.latest_tech])[FEATURE_COLS]
             if self.ce_model is not None:
-                p_ce = 0.25 + 0.55 * float(self.ce_model.predict_proba(x_now)[0][1])
+                raw_ce = float(self.ce_model.predict_proba(x_now)[0][1])
+                prior_ce = float(np.clip(0.34 + 0.16 * (raw_ce / max(0.12, self.ce_base_rate)), 0.32, 0.74))
             if self.pe_model is not None:
-                p_pe = 0.25 + 0.55 * float(self.pe_model.predict_proba(x_now)[0][1])
+                raw_pe = float(self.pe_model.predict_proba(x_now)[0][1])
+                prior_pe = float(np.clip(0.34 + 0.16 * (raw_pe / max(0.12, self.pe_base_rate)), 0.32, 0.74))
 
-        # Intraday Spot vs VWAP + Option Chain PCR + OI Buildup confluence
+        # 2. Live Intraday Signal (65% weight: VWAP + ORB + 15m/30m Momentum + PCR/OI + Heavyweights)
         vwap_diff_pct = ((spot - vwap) / vwap) * 100.0 if vwap > 0 else 0.0
         hw_tot = max(1, int(spot_info.get("heavyweights_total") or 10))
         hw_green_ratio = float(spot_info.get("heavyweights_green") or 5) / hw_tot
+        ret_15m = float(spot_info.get("ret_15m_pct") or 0.0)
+        ret_30m = float(spot_info.get("ret_30m_pct") or 0.0)
+        rsi_5m = float(spot_info.get("intraday_rsi_14") or 50.0)
+        orb_state = str(spot_info.get("orb_breakout") or "INSIDE_ORB")
 
-        # Sum near-ATM OI change (Put writing vs Call writing)
         near_strikes = [s for s in chain_bundle["strikes"] if abs(s["strike"] - atm) <= 150]
         pe_oi_add = sum(int(s.get("pe_oi_chg") or 0) for s in near_strikes)
         ce_oi_add = sum(int(s.get("ce_oi_chg") or 0) for s in near_strikes)
 
-        bull_boost = 0.0
-        bear_boost = 0.0
+        intra_bull = 0.50
+        intra_bear = 0.50
 
-        if vwap_diff_pct >= 0.10:
-            bull_boost += 0.07
+        # (a) Spot vs Volume-Weighted VWAP
+        if vwap_diff_pct >= 0.25:
+            intra_bull += 0.09
+        elif vwap_diff_pct >= 0.10:
+            intra_bull += 0.055
+        elif vwap_diff_pct <= -0.25:
+            intra_bear += 0.09
         elif vwap_diff_pct <= -0.10:
-            bear_boost += 0.07
+            intra_bear += 0.055
 
+        # (b) 09:15-09:30 Opening Range Breakout
+        if orb_state == "BULL_ORB":
+            intra_bull += 0.05
+        elif orb_state == "BEAR_ORB":
+            intra_bear += 0.05
+
+        # (c) 15m / 30m 5-minute candle momentum & non-exhausted intraday RSI
+        if ret_15m >= 0.12 and ret_30m >= 0.18 and 48.0 <= rsi_5m <= 77.0:
+            intra_bull += 0.06
+        elif ret_15m >= 0.08 and rsi_5m >= 52.0:
+            intra_bull += 0.03
+        if ret_15m <= -0.12 and ret_30m <= -0.18 and 23.0 <= rsi_5m <= 52.0:
+            intra_bear += 0.06
+        elif ret_15m <= -0.08 and rsi_5m <= 48.0:
+            intra_bear += 0.03
+
+        # (d) Live Option Chain PCR & near-ATM OI writing
         if pcr >= 1.08:
-            bull_boost += 0.06
+            intra_bull += 0.045
         elif pcr <= 0.88:
-            bear_boost += 0.06
+            intra_bear += 0.045
 
         if pe_oi_add > ce_oi_add * 1.15 and pe_oi_add > 0:
-            bull_boost += 0.05
+            intra_bull += 0.05
         elif ce_oi_add > pe_oi_add * 1.15 and ce_oi_add > 0:
-            bear_boost += 0.05
+            intra_bear += 0.05
 
-        if hw_green_ratio >= 0.65 and chg_pct >= 0.20:
-            bull_boost += 0.05
-        elif hw_green_ratio <= 0.35 and chg_pct <= -0.20:
-            bear_boost += 0.05
+        # (e) Top-10 Heavyweights breadth confirmation
+        if hw_green_ratio >= 0.65 and chg_pct >= 0.15:
+            intra_bull += 0.05
+        elif hw_green_ratio >= 0.60 and vwap_diff_pct > 0.05:
+            intra_bull += 0.025
+        elif hw_green_ratio <= 0.35 and chg_pct <= -0.15:
+            intra_bear += 0.05
+        elif hw_green_ratio <= 0.40 and vwap_diff_pct < -0.05:
+            intra_bear += 0.025
 
-        ce_score = float(np.clip(p_ce + bull_boost - (0.4 * bear_boost), 0.10, 0.92))
-        pe_score = float(np.clip(p_pe + bear_boost - (0.4 * bull_boost), 0.10, 0.92))
+        raw_ce_blend = (0.35 * prior_ce) + (0.65 * intra_bull)
+        raw_pe_blend = (0.35 * prior_pe) + (0.65 * intra_bear)
+        opp_drag_ce = max(0.0, intra_bear - 0.50) * 0.35
+        opp_drag_pe = max(0.0, intra_bull - 0.50) * 0.35
 
-        if max(ce_score, pe_score) < 0.54 or abs(ce_score - pe_score) < 0.04:
+        ce_score = float(np.clip(raw_ce_blend - opp_drag_ce, 0.15, 0.90))
+        pe_score = float(np.clip(raw_pe_blend - opp_drag_pe, 0.15, 0.90))
+
+        if max(ce_score, pe_score) < 0.55 or abs(ce_score - pe_score) < 0.045:
             bias = "NEUTRAL_RANGE"
         elif ce_score > pe_score:
             bias = "BULLISH_CE"
         else:
             bias = "BEARISH_PE"
 
-        # Rank candidate CE & PE strikes around ATM (ATM, 1-ITM, 1-OTM) with full Fees + Theta Decay
+        # Rank candidate CE & PE strikes around ATM (ATM, 1-ITM, 1-OTM)
+        # Note: `ml_win_prob` measures genuine directional + Delta win probability (NO double Theta subtraction);
+        # `strike_rank_score` orders strikes by Delta/Theta efficiency so ATM/1-ITM beats high-decay OTM on 1-DTE/0-DTE.
         candidates: List[Dict[str, Any]] = []
         for s in chain_bundle["strikes"]:
             k = float(s["strike"])
@@ -250,14 +341,17 @@ class NseOptionsBrain:
                     opt_type=opt_type,
                     iv_pct=iv_val,
                 )
-                # Efficiency score favors sweet-spot |Delta| in [0.45, 0.65] and lower daily decay %
                 abs_delta = abs(decay.delta)
-                delta_bonus = 0.06 if (0.45 <= abs_delta <= 0.66) else (-0.06 if abs_delta < 0.36 else 0.01)
-                theta_penalty = min(0.14, max(0.0, (decay.daily_decay_pct_of_premium - 10.0) * 0.006))
+                delta_align = 0.03 if (0.46 <= abs_delta <= 0.68) else (-0.08 if abs_delta < 0.38 else 0.01)
+                win_prob = round(float(np.clip(dir_conf + delta_align, 0.08, 0.92)), 4)
 
-                composite_score = round(float(np.clip(dir_conf + delta_bonus - theta_penalty, 0.05, 0.94)), 4)
-                est_target_prem = round(prem * 1.30, 2)
-                fees = estimate_option_roundtrip_charges(prem, est_target_prem, qty)
+                # Separate strike-ordering penalty so higher-Delta / lower-extrinsic strikes rank first near expiry
+                decay_rank_drag = min(0.08, max(0.0, (decay.daily_decay_pct_of_premium - 15.0) * 0.002))
+                strike_rank_score = round(win_prob - decay_rank_drag, 4)
+
+                slipped_buy = round(prem * 1.005, 2)
+                est_target_sell = round(slipped_buy * 1.30 * 0.995, 2)
+                fees = estimate_option_roundtrip_charges(slipped_buy, est_target_sell, qty)
 
                 candidates.append(
                     {
@@ -270,28 +364,31 @@ class NseOptionsBrain:
                         "lot_size": lot_size,
                         "lots": lots,
                         "qty": qty,
-                        "capital_required": round(prem * qty, 2),
+                        "capital_required": round(slipped_buy * qty, 2),
                         "buy_charges": fees["buy_charges"],
                         "est_sell_charges": fees["sell_charges"],
                         "roundtrip_charges": fees["total_roundtrip_charges"],
                         "oi": oi_val,
                         "iv_pct": decay.iv_pct,
                         "delta": decay.delta,
+                        "dte_days": decay.dte_days,
                         "theta_lot_day": decay.theta_per_lot_day,
                         "theta_lot_hour": decay.theta_per_lot_hour,
                         "extrinsic_pct": decay.extrinsic_pct_of_premium,
                         "daily_decay_pct": decay.daily_decay_pct_of_premium,
                         "decay_severity": decay.decay_severity,
                         "decay_profile": asdict(decay),
-                        "ml_win_prob": composite_score,
+                        "ml_win_prob": win_prob,
+                        "strike_rank_score": strike_rank_score,
                     }
                 )
 
-        candidates.sort(key=lambda x: x["ml_win_prob"], reverse=True)
+        candidates.sort(key=lambda x: (x["strike_rank_score"], x["ml_win_prob"]), reverse=True)
         summary = (
-            f"Bias={bias} (CE={ce_score*100:.1f}%, PE={pe_score*100:.1f}%) | Spot vs VWAP={vwap_diff_pct:+.2f}% | "
-            f"PCR={pcr:.2f} | Heavyweights Green={spot_info.get('heavyweights_green')}/{spot_info.get('heavyweights_total')} | "
-            f"{len(candidates)} strikes affordable within ₹20,000."
+            f"Bias={bias} (CE={ce_score*100:.1f}%, PE={pe_score*100:.1f}% | Prior {prior_ce*100:.0f}%/{prior_pe*100:.0f}%) | "
+            f"VWAP={vwap_diff_pct:+.2f}% ({orb_state}, 15m={ret_15m:+.2f}%) | "
+            f"PCR={pcr:.2f} | Heavyweights={spot_info.get('heavyweights_green')}/{spot_info.get('heavyweights_total')} | "
+            f"{len(candidates)} strikes affordable."
         )
         return {
             "bias": bias,
@@ -326,29 +423,38 @@ class NseOptionsBrain:
         return self._finbert_pipe
 
     def crosscheck_news(self, headlines: List[str], intended_option_type: str) -> Dict[str, Any]:
-        """Cross-checks pulled NSE filings against intended option side (`CE` or `PE`)."""
-        if not headlines:
+        """Cross-checks material NSE filings (boilerplate-filtered & cached) against intended option side."""
+        clean_headlines = [
+            h for h in (headlines or [])
+            if not any(bp in h.lower() for bp in BOILERPLATE_FILING_NOISE)
+        ]
+        if not clean_headlines:
             return {
                 "sentiment": "neutral",
                 "score": 0.0,
                 "conflict": False,
                 "severe_halt": False,
-                "summary": "No adverse NSE corporate filings found; neutral news backdrop.",
+                "summary": "No material adverse NSE corporate filings (routine boilerplate filtered); neutral backdrop.",
             }
 
-        joined = " ".join(headlines).lower()
+        joined = " ".join(clean_headlines).lower()
         severe_halt = any(k in joined for k in SEVERE_RISK_KEYWORDS)
 
         pipe = self._ensure_finbert()
         avg_score = 0.0
         if pipe:
             try:
-                preds = pipe(headlines[:6])
-                vals = []
-                for p in preds:
-                    lbl = str(p.get("label", "neutral")).lower()
-                    sc = float(p.get("score", 0.5))
-                    vals.append(sc if lbl == "positive" else (-sc if lbl == "negative" else 0.0))
+                target_h = clean_headlines[:6]
+                unseen = [h for h in target_h if h not in self._finbert_score_cache]
+                if unseen:
+                    preds = pipe(unseen)
+                    for h_txt, p in zip(unseen, preds):
+                        lbl = str(p.get("label", "neutral")).lower()
+                        sc = float(p.get("score", 0.5))
+                        self._finbert_score_cache[h_txt] = sc if lbl == "positive" else (-sc if lbl == "negative" else 0.0)
+                    if len(self._finbert_score_cache) > 250:
+                        self._finbert_score_cache.clear()
+                vals = [self._finbert_score_cache.get(h, 0.0) for h in target_h]
                 avg_score = round(float(np.mean(vals)), 3) if vals else 0.0
             except Exception:
                 avg_score = 0.0
@@ -356,10 +462,9 @@ class NseOptionsBrain:
         sentiment = "positive" if avg_score >= 0.22 else ("negative" if avg_score <= -0.22 else "neutral")
         opt = intended_option_type.upper()
 
-        # Conflict check: Buying CALL into strongly negative news, or Buying PUT into strongly positive catalyst
         conflict = (opt == "CE" and avg_score <= -0.35) or (opt == "PE" and avg_score >= 0.35)
         summary = (
-            f"FinBERT cross-checked {len(headlines)} NSE filings -> {sentiment.upper()} ({avg_score:+.2f}) | "
+            f"FinBERT cross-checked {len(clean_headlines)} material NSE filings -> {sentiment.upper()} ({avg_score:+.2f}) | "
             f"Conflict with {opt}: {'YES (VETO)' if conflict else 'NO'}"
         )
         return {
@@ -367,7 +472,7 @@ class NseOptionsBrain:
             "score": avg_score,
             "conflict": conflict,
             "severe_halt": severe_halt,
-            "headlines": headlines[:4],
+            "headlines": clean_headlines[:4],
             "summary": summary,
         }
 
@@ -427,113 +532,154 @@ class NseOptionsBrain:
         if not cands:
             return {"action": "WAIT", "reason": "No NSE option contract met ₹20,000 lot & liquidity rules."}
 
-        top = cands[0]
+        # Hard Quantitative & Theta Guardrails (filter candidate aligned with active directional bias)
+        bias = research.get("bias", "NEUTRAL_RANGE")
+        if bias == "NEUTRAL_RANGE":
+            return {
+                "action": "WAIT",
+                "candidate": cands[0],
+                "gate": "NEUTRAL_REGIME",
+                "reason": f"EVALUATION HOLD: NIFTY 50 is in NEUTRAL_RANGE — avoiding option buying so Theta (₹{abs(cands[0]['theta_lot_day']):.0f}/day) doesn't bleed ₹20K principal.",
+            }
+
+        want_opt = "CE" if bias == "BULLISH_CE" else "PE"
+        aligned = [c for c in cands if c["option_type"] == want_opt]
+        if not aligned:
+            return {"action": "WAIT", "gate": "NO_ALIGNED_STRIKE", "reason": f"No affordable {want_opt} strike met ≥₹45 premium & risk rules."}
+
+        top = aligned[0]
         contract = top["contract"]
         prem = float(top["ltp"])
         qty = int(top["qty"])
         win_prob = float(top["ml_win_prob"])
+        abs_delta = abs(float(top["delta"]))
+        dte_days = float(top.get("dte_days", 2.5))
+        daily_decay_pct = float(top["daily_decay_pct"])
 
+        # Slippage-aligned entry, SL/Target trigger levels, and slipped exit proceeds
         sl_pct = 18.0
         tg_pct = 32.0
-        sl_prem = round(prem * (1.0 - sl_pct / 100.0), 2)
-        tg_prem = round(prem * (1.0 + tg_pct / 100.0), 2)
+        slipped_entry = round(prem * 1.005, 2)
+        sl_prem = round(slipped_entry * (1.0 - sl_pct / 100.0), 2)
+        tg_prem = round(slipped_entry * (1.0 + tg_pct / 100.0), 2)
+        slipped_sl_exit = round(sl_prem * 0.995, 2)
+        slipped_tg_exit = round(tg_prem * 0.995, 2)
 
-        buy_c = calculate_nse_option_charges(prem, qty, "BUY").total_charges
-        sell_c_tg = calculate_nse_option_charges(tg_prem, qty, "SELL").total_charges
-        sell_c_sl = calculate_nse_option_charges(sl_prem, qty, "SELL").total_charges
+        buy_c = calculate_nse_option_charges(slipped_entry, qty, "BUY").total_charges
+        sell_c_tg = calculate_nse_option_charges(slipped_tg_exit, qty, "SELL").total_charges
+        sell_c_sl = calculate_nse_option_charges(slipped_sl_exit, qty, "SELL").total_charges
 
-        net_reward = round(((tg_prem - prem) * qty) - (buy_c + sell_c_tg), 2)
-        net_risk = round(((prem - sl_prem) * qty) + (buy_c + sell_c_sl), 2)
+        net_reward = round(((slipped_tg_exit - slipped_entry) * qty) - (buy_c + sell_c_tg), 2)
+        net_risk = round(((slipped_entry - slipped_sl_exit) * qty) + (buy_c + sell_c_sl), 2)
         rr_ratio = round(net_reward / max(1.0, net_risk), 2)
-
-        # Hard Quantitative & Theta Guardrails
-        if research.get("bias") == "NEUTRAL_RANGE":
-            return {
-                "action": "WAIT",
-                "candidate": top,
-                "reason": f"EVALUATION HOLD: NIFTY 50 is in NEUTRAL_RANGE — avoiding option buying so Theta (₹{abs(top['theta_lot_day']):.0f}/day) doesn't bleed ₹20K principal.",
-            }
 
         if news_check.get("severe_halt") or news_check.get("conflict"):
             return {
                 "action": "WAIT",
                 "candidate": top,
+                "gate": "FINBERT_NEWS_VETO",
                 "reason": f"EVALUATION VETO: News cross-check conflicted with {contract} ({news_check.get('summary')}).",
             }
 
-        if abs(float(top["delta"])) < 0.40:
+        is_near_expiry = (dte_days <= 1.5) or (daily_decay_pct > 35.0)
+        req_delta = 0.48 if is_near_expiry else 0.42
+        req_win_prob = 0.62 if is_near_expiry else 0.58
+
+        if abs_delta < req_delta:
             return {
                 "action": "WAIT",
                 "candidate": top,
-                "reason": f"EVALUATION VETO: {contract} |Delta|={abs(top['delta']):.2f} (< 0.40) has poor spot participation vs Theta decay.",
+                "gate": "DELTA_TOO_LOW",
+                "reason": f"EVALUATION VETO: {contract} |Delta|={abs_delta:.2f} (need ≥{req_delta:.2f}) has weak spot participation vs Theta decay.",
             }
 
-        if float(top["daily_decay_pct"]) > 26.0 and win_prob < 0.68:
+        if win_prob < req_win_prob or net_reward <= 250.0 or rr_ratio < 1.30:
             return {
                 "action": "WAIT",
                 "candidate": top,
-                "reason": f"THETA VETO: {contract} decays {top['daily_decay_pct']:.1f}%/day (₹{abs(top['theta_lot_hour']):.1f}/hr) — too steep for {win_prob*100:.1f}% win prob.",
-            }
-
-        if win_prob < 0.58 or net_reward <= 250.0 or rr_ratio < 1.35:
-            return {
-                "action": "WAIT",
-                "candidate": top,
+                "gate": "QUANT_RR_OR_WINPROB",
                 "reason": (
-                    f"EVALUATION WAIT: {contract} WinProb={win_prob*100:.1f}% (need ≥58%), "
-                    f"Net Reward ₹{net_reward:.0f} vs Net Risk ₹{net_risk:.0f} (R:R {rr_ratio}x after ₹{buy_c+sell_c_tg:.2f} BUY+SELL charges)."
+                    f"EVALUATION WAIT: {contract} WinProb={win_prob*100:.1f}% (need ≥{req_win_prob*100:.0f}%), "
+                    f"Slippage-Adj Net Reward ₹{net_reward:.0f} vs Net Risk ₹{net_risk:.0f} (R:R {rr_ratio}x after 1% slip + ₹{buy_c+sell_c_tg:.2f} fees)."
                 ),
             }
 
-        # Stage 4 LLM Review (Gemini API if GEMINI_API_KEY is set -> else local Qwen2.5)
+        # Stage 4 LLM Review (Gemini API multi-tier chain -> local Qwen2.5 on GPU / fail-closed on CI CPU)
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
         prompt = (
             "You are an NSE F&O Options Risk Evaluator managing ₹20,000 principal (Long Options only).\n"
-            f"Contract: {contract} | Lot: {top['lots']}x{top['lot_size']}={qty} qty | Premium: ₹{prem:.2f} (Outlay ₹{top['capital_required']:,.2f} / Cash ₹{cash_balance:,.2f})\n"
-            f"Stage 2 Research: {research['summary']} | Composite WinProb: {win_prob*100:.1f}%\n"
+            f"Contract: {contract} | Lot: {top['lots']}x{top['lot_size']}={qty} qty | Raw LTP: ₹{prem:.2f} (Slipped Entry ₹{slipped_entry:.2f}, Outlay ₹{slipped_entry*qty:,.2f} / Cash ₹{cash_balance:,.2f})\n"
+            f"Stage 2 Research: {research['summary']} | WinProb: {win_prob*100:.1f}%\n"
             f"Stage 3 News Cross-Check (FinBERT): {news_check['summary']}\n"
-            f"Market Charges: BUY=₹{buy_c:.2f}, SELL=₹{sell_c_tg:.2f}, Total=₹{buy_c+sell_c_tg:.2f}\n"
-            f"Greeks & Decay: Delta={top['delta']:.2f}, IV={top['iv_pct']}%, Theta=₹{top['theta_lot_day']:.0f}/day (₹{top['theta_lot_hour']:.1f}/hr), "
+            f"Market Charges + 1% Roundtrip Slippage: BUY Fee=₹{buy_c:.2f}, SELL Fee=₹{sell_c_tg:.2f}, Total Fee=₹{buy_c+sell_c_tg:.2f}\n"
+            f"Greeks & Decay: Delta={top['delta']:.2f}, DTE={dte_days:.2f}d, IV={top['iv_pct']}%, Theta=₹{top['theta_lot_day']:.0f}/day (₹{top['theta_lot_hour']:.1f}/hr), "
             f"Extrinsic={top['extrinsic_pct']}%, DecaySeverity={top['decay_severity']}\n"
-            f"Net Reward @ +{tg_pct:.0f}%: +₹{net_reward:.0f} | Net Risk @ -{sl_pct:.0f}%: -₹{net_risk:.0f} (R:R {rr_ratio}x)\n\n"
+            f"Slippage-Adj Net Reward @ +{tg_pct:.0f}%: +₹{net_reward:.0f} | Net Risk @ -{sl_pct:.0f}%: -₹{net_risk:.0f} (R:R {rr_ratio}x)\n\n"
             'Reply ONLY with JSON: {"action":"BUY" or "WAIT","sl_pct":18,"target_pct":32,"reason":"1 concise sentence"}'
         )
 
         if gemini_key:
-            for gemini_model in (os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"), "gemini-3.5-flash-lite"):
+            raw_chain = [
+                os.environ.get("GEMINI_MODEL", "").strip(),
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-flash-latest",
+            ]
+            model_chain: List[str] = []
+            for m_id in raw_chain:
+                if m_id and m_id not in model_chain:
+                    model_chain.append(m_id)
+
+            fallback_errors: List[str] = []
+            for gemini_model in model_chain:
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
                     resp = requests.post(
                         url,
                         json={
                             "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140},
+                            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 160},
                         },
-                        timeout=12,
+                        timeout=14,
                     )
-                    resp.raise_for_status()
+                    if resp.status_code != 200:
+                        fallback_errors.append(f"{gemini_model}:HTTP_{resp.status_code}")
+                        continue
                     reply = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                     m = re.search(r"\{[\s\S]*\}", reply)
-                    if m:
-                        obj = json.loads(m.group(0))
-                        act = str(obj.get("action", "WAIT")).upper()
-                        sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 18.0))
-                        tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
-                        self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
-                        return {
-                            "action": "BUY" if act == "BUY" else "WAIT",
-                            "candidate": top,
-                            "sl_premium": round(prem * (1.0 - sl_p / 100.0), 2),
-                            "target_premium": round(prem * (1.0 + tg_p / 100.0), 2),
-                            "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Approved option setup.')}",
-                        }
-                except Exception:
+                    if not m:
+                        fallback_errors.append(f"{gemini_model}:NO_JSON")
+                        continue
+                    obj = json.loads(m.group(0))
+                    act = str(obj.get("action", "WAIT")).upper()
+                    sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 18.0))
+                    tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
+                    self.active_stack_label = f"LightGBM + FinBERT + {gemini_model} + BSM Theta"
+                    fb_note = "; ".join(fallback_errors) if fallback_errors else "none"
+                    return {
+                        "action": "BUY" if act == "BUY" else "WAIT",
+                        "candidate": top,
+                        "gate": "APPROVED" if act == "BUY" else "GEMINI_WAIT",
+                        "llm_model_used": gemini_model,
+                        "fallback_reason": fb_note,
+                        "sl_premium": round(slipped_entry * (1.0 - sl_p / 100.0), 2),
+                        "target_premium": round(slipped_entry * (1.0 + tg_p / 100.0), 2),
+                        "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Evaluated option setup.')}",
+                    }
+                except Exception as exc:
+                    fallback_errors.append(f"{gemini_model}:{type(exc).__name__}")
                     continue
-            # Fail-closed on CPU if Gemini API is configured but unreachable (avoid OOM loading local Qwen on CI)
+
+            fb_summary = "; ".join(fallback_errors) or "unknown_error"
+            print(f"[STAGE4-GEMINI-WARN] All Gemini models failed ({fb_summary})", flush=True)
             return {
                 "action": "WAIT",
                 "candidate": top,
-                "reason": "EVALUATION HOLD (Fail-Closed): Gemini API unreachable; skipping trade rather than loading heavy local LLM on CPU.",
+                "gate": "GEMINI_API_FAIL_CLOSED",
+                "llm_model_used": "none",
+                "fallback_reason": fb_summary,
+                "reason": f"EVALUATION HOLD (Fail-Closed): Gemini API chain unreachable ({fb_summary}); skipping trade on CPU.",
             }
 
         if self._ensure_qwen():
@@ -553,13 +699,16 @@ class NseOptionsBrain:
                 if m:
                     obj = json.loads(m.group(0))
                     act = str(obj.get("action", "WAIT")).upper()
-                    sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 22.0))
+                    sl_p = float(np.clip(float(obj.get("sl_pct", sl_pct)), 12.0, 18.0))
                     tg_p = float(np.clip(float(obj.get("target_pct", tg_pct)), 24.0, 48.0))
                     return {
                         "action": "BUY" if act == "BUY" else "WAIT",
                         "candidate": top,
-                        "sl_premium": round(prem * (1.0 - sl_p / 100.0), 2),
-                        "target_premium": round(prem * (1.0 + tg_p / 100.0), 2),
+                        "gate": "APPROVED" if act == "BUY" else "QWEN_WAIT",
+                        "llm_model_used": self.active_stack_label,
+                        "fallback_reason": "local_qwen",
+                        "sl_premium": round(slipped_entry * (1.0 - sl_p / 100.0), 2),
+                        "target_premium": round(slipped_entry * (1.0 + tg_p / 100.0), 2),
                         "reason": f"[{self.active_stack_label}] {obj.get('reason', 'Approved option setup.')}",
                     }
             except Exception:

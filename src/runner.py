@@ -153,6 +153,10 @@ class NseOptionsOrchestrator:
             "declines": spot_info["declines"],
             "heavyweights_green": spot_info["heavyweights_green"],
             "heavyweights_total": spot_info["heavyweights_total"],
+            "orb_breakout": spot_info.get("orb_breakout", "INSIDE_ORB"),
+            "ret_15m_pct": spot_info.get("ret_15m_pct", 0.0),
+            "vwap_source": spot_info.get("vwap_source", "TypicalPrice"),
+            "chain_timestamp": chain.get("chain_timestamp", ""),
             "market_open": spot_info["market_open"],
             "regime": "UNKNOWN",
             "data_source": chain["source"],
@@ -239,7 +243,12 @@ class NseOptionsOrchestrator:
         # ==============================================================
         # STAGE 3: NEWS CROSS-CHECK
         # ==============================================================
-        top_opt_type = research["candidates"][0]["option_type"] if research["candidates"] else "CE"
+        if research["bias"] == "BULLISH_CE":
+            top_opt_type = "CE"
+        elif research["bias"] == "BEARISH_PE":
+            top_opt_type = "PE"
+        else:
+            top_opt_type = research["candidates"][0]["option_type"] if research["candidates"] else "CE"
         headlines = self.mcp.get_nse_market_news_headlines(days_back=3)
         news_check = self.brain.crosscheck_news(headlines, top_opt_type)
         s3_status = "VETO" if (news_check["conflict"] or news_check["severe_halt"]) else "PASS"
@@ -308,6 +317,8 @@ class NseOptionsOrchestrator:
                 finbert_sentiment=news_check["sentiment"],
                 finbert_score=float(news_check["score"]),
                 ai_thesis=evaluation["reason"],
+                llm_model_used=str(evaluation.get("llm_model_used") or "quant_rule"),
+                fallback_reason=str(evaluation.get("fallback_reason") or "none"),
             )
             if pos:
                 self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
@@ -318,6 +329,18 @@ class NseOptionsOrchestrator:
                 )
                 self.publish_state(force_git_push=True)
                 return
+
+        if research.get("bias") != "NEUTRAL_RANGE" and evaluation.get("candidate"):
+            rc = evaluation["candidate"]
+            self.ledger.log_rejected_setup(
+                contract=str(rc["contract"]),
+                bias=str(research["bias"]),
+                premium=float(rc["ltp"]),
+                spot=float(spot_info["nifty50"]),
+                win_prob=float(rc["ml_win_prob"]),
+                gate=str(evaluation.get("gate") or "STAGE4_WAIT"),
+                reason=str(evaluation["reason"]),
+            )
 
         self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
         self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", evaluation["reason"])
