@@ -47,8 +47,14 @@ FEATURE_COLS = [
 ]
 
 SEVERE_RISK_KEYWORDS = (
-    "circuit breaker", "trading halt", "war", "default", "emergency rate hike",
-    "fraud", "sebi ban", "insolvency",
+    "circuit breaker", "circuit breakers",
+    "trading halt", "trading halts", "trading halted",
+    "war", "wars",
+    "default", "defaults", "defaulted",
+    "emergency rate hike", "emergency rate hikes",
+    "fraud", "frauds",
+    "sebi ban", "sebi bans",
+    "insolvency",
 )
 _SEVERE_RISK_PATTERN = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in SEVERE_RISK_KEYWORDS) + r")\b")
 

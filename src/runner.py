@@ -37,7 +37,12 @@ def current_ist_minutes() -> int:
     return dt.hour * 60 + dt.minute
 
 
-def git_sync_encrypted_state(repo_root: Path, commit_msg: str, max_retries: int = 1) -> bool:
+def git_sync_encrypted_state(
+    repo_root: Path,
+    commit_msg: str,
+    max_retries: int = 1,
+    include_cycles: bool = False,
+) -> bool:
     attempts = max(1, int(max_retries))
     for attempt in range(attempts):
         try:
@@ -48,15 +53,16 @@ def git_sync_encrypted_state(repo_root: Path, commit_msg: str, max_retries: int 
 
             cycles_dir = repo_root / "data" / "cycles"
             cycle_backups: dict[Path, bytes] = {}
-            if cycles_dir.exists():
+            if include_cycles and cycles_dir.exists():
                 for cf in cycles_dir.glob("*.enc"):
                     cycle_backups[cf] = cf.read_bytes()
 
             # Abort any interrupted rebase and sync cleanly with origin/main so state pushes never conflict
             subprocess.run(["git", "rebase", "--abort"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True)
-            if fetch.returncode == 0:
-                subprocess.run(["git", "reset", "--mixed", "origin/main"], cwd=repo_root, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if fetch.returncode != 0:
+                raise RuntimeError(f"git fetch origin main failed (rc={fetch.returncode})")
+            subprocess.run(["git", "reset", "--mixed", "origin/main"], cwd=repo_root, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             if web_bytes is not None:
                 enc_web.parent.mkdir(parents=True, exist_ok=True)
@@ -64,12 +70,13 @@ def git_sync_encrypted_state(repo_root: Path, commit_msg: str, max_retries: int 
             if led_bytes is not None:
                 enc_led.parent.mkdir(parents=True, exist_ok=True)
                 enc_led.write_bytes(led_bytes)
-            for cf, cbytes in cycle_backups.items():
-                cf.parent.mkdir(parents=True, exist_ok=True)
-                cf.write_bytes(cbytes)
+            if include_cycles:
+                for cf, cbytes in cycle_backups.items():
+                    cf.parent.mkdir(parents=True, exist_ok=True)
+                    cf.write_bytes(cbytes)
 
             subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
-            if cycles_dir.exists():
+            if include_cycles and cycles_dir.exists():
                 subprocess.run(["git", "add", "data/cycles"], cwd=repo_root, check=False)
             diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
             if diff.returncode == 0:
@@ -121,6 +128,7 @@ class NseOptionsOrchestrator:
                     self.repo_root,
                     f"chore(options-monitor): update encrypted ₹20K NSE state [{now_ist().strftime('%H:%M:%S IST')}]",
                     max_retries=3 if force_git_push else 1,
+                    include_cycles=force_git_push,
                 )
                 self._last_git_push_ts = now_ts
                 if require_push_success and not pushed:
@@ -368,28 +376,25 @@ class NseOptionsOrchestrator:
         # ==============================================================
         # STAGE 5: ACTION
         # ==============================================================
+        final_gate = str(evaluation.get("gate") or s4_status)
+        final_reason = str(evaluation["reason"])
+        force_push_now = False
+
         if not allow_new_entries:
-            self.ledger.update_pipeline_stage(
-                "stage_5_action",
-                "OBSERVE_ONLY",
-                "Observation window / snapshot scan — no live entry placed.",
-            )
-            self.publish_state()
-            return
-
-        if self.ledger.realized_net_pnl_today() <= DAILY_MAX_LOSS_INR:
+            final_gate = "OBSERVE_ONLY"
+            final_reason = "Observation window / entries disabled — no live entry placed."
+            self.ledger.update_pipeline_stage("stage_5_action", "OBSERVE_ONLY", final_reason)
+        elif self.ledger.realized_net_pnl_today() <= DAILY_MAX_LOSS_INR:
             self.ledger.state["bot_status"] = "DAILY_RISK_CAP_REACHED"
-            self.ledger.update_pipeline_stage("stage_5_action", "RISK_LOCK", "Daily -6% loss cap hit — protecting ₹20,000 principal.")
-            self.publish_state()
-            return
-
-        if self.ledger.trades_today_count() >= MAX_TRADES_PER_DAY:
+            final_gate = "RISK_LOCK"
+            final_reason = "Daily -6% loss cap hit — protecting ₹20,000 principal."
+            self.ledger.update_pipeline_stage("stage_5_action", "RISK_LOCK", final_reason)
+        elif self.ledger.trades_today_count() >= MAX_TRADES_PER_DAY:
             self.ledger.state["bot_status"] = "MAX_DAILY_TRADES_COMPLETED"
-            self.ledger.update_pipeline_stage("stage_5_action", "DONE_TODAY", "Max 2 high-conviction option trades completed today.")
-            self.publish_state()
-            return
-
-        if evaluation["action"] == "BUY" and evaluation.get("candidate") and chain.get("entry_eligible", True) and not chain.get("is_synthetic", False):
+            final_gate = "DONE_TODAY"
+            final_reason = "Max 2 high-conviction option trades completed today."
+            self.ledger.update_pipeline_stage("stage_5_action", "DONE_TODAY", final_reason)
+        elif evaluation["action"] == "BUY" and evaluation.get("candidate") and chain.get("entry_eligible", True) and not chain.get("is_synthetic", False):
             c = evaluation["candidate"]
             pos = self.ledger.open_option_buy(
                 underlying=c["underlying"],
@@ -412,25 +417,29 @@ class NseOptionsOrchestrator:
             )
             if pos:
                 self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
-                self.ledger.update_pipeline_stage(
-                    "stage_5_action",
-                    "EXECUTED_BUY",
-                    f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f}).",
+                final_gate = "EXECUTED_BUY"
+                final_reason = f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f})."
+                self.ledger.update_pipeline_stage("stage_5_action", "EXECUTED_BUY", final_reason)
+                force_push_now = True
+            else:
+                self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+                self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
+                self.ledger.log_thought("INFO", "EVAL", final_reason)
+        else:
+            self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
+            self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", final_reason)
+            self.ledger.log_thought("INFO", "EVAL", final_reason)
+            if research.get("bias") != "NEUTRAL_RANGE" and evaluation.get("candidate"):
+                rc = evaluation["candidate"]
+                self.ledger.log_rejected_setup(
+                    contract=str(rc["contract"]),
+                    bias=str(research["bias"]),
+                    premium=float(rc["ltp"]),
+                    spot=float(spot_info["nifty50"]),
+                    win_prob=float(rc["ml_win_prob"]),
+                    gate=final_gate,
+                    reason=final_reason,
                 )
-                self.publish_state(force_git_push=True)
-                return
-
-        if research.get("bias") != "NEUTRAL_RANGE" and evaluation.get("candidate"):
-            rc = evaluation["candidate"]
-            self.ledger.log_rejected_setup(
-                contract=str(rc["contract"]),
-                bias=str(research["bias"]),
-                premium=float(rc["ltp"]),
-                spot=float(spot_info["nifty50"]),
-                win_prob=float(rc["ml_win_prob"]),
-                gate=str(evaluation.get("gate") or "STAGE4_WAIT"),
-                reason=str(evaluation["reason"]),
-            )
 
         try:
             aq = research.get("atm_quote") or {}
@@ -440,8 +449,8 @@ class NseOptionsOrchestrator:
                     "ce_score": research.get("ce_score"),
                     "pe_score": research.get("pe_score"),
                     "bias": research.get("bias"),
-                    "gate": evaluation.get("gate") or s4_status,
-                    "reason": evaluation.get("reason"),
+                    "gate": final_gate,
+                    "reason": final_reason,
                     "expiry": chain.get("expiry"),
                     "dte_days": aq.get("dte_days"),
                     "atm_ce_premium": aq.get("atm_ce_premium"),
@@ -458,10 +467,7 @@ class NseOptionsOrchestrator:
         except Exception as exc:
             print(f"[CYCLE-LOG-WARN] {exc}", flush=True)
 
-        self.ledger.state["bot_status"] = "SCANNING_SELECTIVE"
-        self.ledger.update_pipeline_stage("stage_5_action", "WAIT_CASH_SAFE", evaluation["reason"])
-        self.ledger.log_thought("INFO", "EVAL", evaluation["reason"])
-        self.publish_state()
+        self.publish_state(force_git_push=force_push_now)
 
     def run_market_session_loop(self, until_ist_hhmm: str = "15:33") -> None:
         dt = now_ist()
