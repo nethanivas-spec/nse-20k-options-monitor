@@ -4,6 +4,11 @@ on:
   schedule:
     # 03:05 UTC = 08:35 AM IST, Monday through Friday (absorbs 20-25 min GitHub cron jitter before 09:00-09:15 IST)
     - cron: '5 3 * * 1-5'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/indian_1k_mock_test.yml'
   workflow_dispatch:
     inputs:
       mode:
@@ -19,8 +24,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: nse-20k-options-mock-trader
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  group: nse-20k-options-mock-trader-v2
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
 
 jobs:
   morning_session:
@@ -73,7 +78,7 @@ jobs:
   afternoon_session:
     name: NSE Options Afternoon & 15:15 Theta Square-Off (12:25 - 15:35 IST)
     needs: morning_session
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event.inputs.mode == 'session') }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || github.event.inputs.mode == 'session') }}
     runs-on: ubuntu-latest
     timeout-minutes: 225
     steps:
