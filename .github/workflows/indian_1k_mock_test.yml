@@ -2,8 +2,8 @@ name: ₹20,000 NSE Options 5-Stage AI Mock Test (09:00-15:35 IST)
 
 on:
   schedule:
-    # 03:30 UTC = 09:00 AM IST, Monday through Friday
-    - cron: '30 3 * * 1-5'
+    # 03:05 UTC = 08:35 AM IST, Monday through Friday (absorbs 20-25 min GitHub cron jitter before 09:00-09:15 IST)
+    - cron: '5 3 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: nse-20k-options-mock-trader
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   morning_session:
@@ -73,7 +73,7 @@ jobs:
   afternoon_session:
     name: NSE Options Afternoon & 15:15 Theta Square-Off (12:25 - 15:35 IST)
     needs: morning_session
-    if: ${{ always() && (github.event_name == 'schedule' || github.event.inputs.mode == 'session') }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event.inputs.mode == 'session') }}
     runs-on: ubuntu-latest
     timeout-minutes: 225
     steps:

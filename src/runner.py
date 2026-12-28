@@ -39,15 +39,34 @@ def current_ist_minutes() -> int:
 
 def git_sync_encrypted_state(repo_root: Path, commit_msg: str) -> bool:
     try:
+        enc_web = repo_root / "docs" / "encrypted_state.json"
+        enc_led = repo_root / "data" / "ledger.enc"
+        web_bytes = enc_web.read_bytes() if enc_web.exists() else None
+        led_bytes = enc_led.read_bytes() if enc_led.exists() else None
+
+        # Abort any interrupted rebase and sync cleanly with origin/main so state pushes never conflict
+        subprocess.run(["git", "rebase", "--abort"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True)
+        if fetch.returncode == 0:
+            subprocess.run(["git", "reset", "--mixed", "origin/main"], cwd=repo_root, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        if web_bytes is not None:
+            enc_web.parent.mkdir(parents=True, exist_ok=True)
+            enc_web.write_bytes(web_bytes)
+        if led_bytes is not None:
+            enc_led.parent.mkdir(parents=True, exist_ok=True)
+            enc_led.write_bytes(led_bytes)
+
         subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
         diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
         if diff.returncode == 0:
             return False
         subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_root, check=True)
-        subprocess.run(["git", "pull", "--rebase", "origin"], cwd=repo_root, check=False)
-        subprocess.run(["git", "push"], cwd=repo_root, check=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=repo_root, check=True)
+        print(f"[GIT-SYNC] {commit_msg}", flush=True)
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[GIT-SYNC-ERR] {exc}", flush=True)
         return False
 
 
@@ -214,6 +233,7 @@ class NseOptionsOrchestrator:
         )
         self.ledger.state["market_snapshot"]["regime"] = research["bias"]
         self.ledger.state["latest_candidates"] = research["candidates"][:8]
+        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 2] PASS: {research['summary']}", flush=True)
         self.ledger.update_pipeline_stage("stage_2_research_analyze", "PASS", research["summary"])
 
         # ==============================================================
@@ -222,23 +242,27 @@ class NseOptionsOrchestrator:
         top_opt_type = research["candidates"][0]["option_type"] if research["candidates"] else "CE"
         headlines = self.mcp.get_nse_market_news_headlines(days_back=3)
         news_check = self.brain.crosscheck_news(headlines, top_opt_type)
+        s3_status = "VETO" if (news_check["conflict"] or news_check["severe_halt"]) else "PASS"
+        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 3] {s3_status}: {news_check['summary']}", flush=True)
         self.ledger.update_pipeline_stage(
             "stage_3_news_crosscheck",
-            "VETO" if (news_check["conflict"] or news_check["severe_halt"]) else "PASS",
+            s3_status,
             news_check["summary"],
         )
 
         # ==============================================================
-        # STAGE 4: EVALUATION (MARKET CHARGES + THETA DECAY + QWEN2.5)
+        # STAGE 4: EVALUATION (MARKET CHARGES + THETA DECAY + GEMINI / FALLBACK)
         # ==============================================================
         evaluation = self.brain.evaluate_option_trade(
             research=research,
             news_check=news_check,
             cash_balance=float(self.ledger.state["cash_balance"]),
         )
+        s4_status = "APPROVED" if evaluation["action"] == "BUY" else "WAIT"
+        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 4] {s4_status} ({self.brain.active_stack_label}): {evaluation['reason']}", flush=True)
         self.ledger.update_pipeline_stage(
             "stage_4_evaluation",
-            "APPROVED" if evaluation["action"] == "BUY" else "WAIT",
+            s4_status,
             evaluation["reason"],
         )
 

@@ -323,6 +323,33 @@ class NseBseMcpClient:
         except Exception:
             pass
 
+        # 3b. Cloud-IP / Truncation Fallback for Top-10 NIFTY Heavyweights breadth
+        if info["heavyweights_total"] < 5:
+            try:
+                hw_tickers = [f"{s}.NS" for s in NIFTY_HEAVYWEIGHTS]
+                hw_df = yf.download(hw_tickers, period="2d", interval="1d", progress=False, threads=False)
+                if not hw_df.empty and "Close" in hw_df:
+                    closes = hw_df["Close"].dropna(how="all")
+                    if len(closes) >= 2:
+                        hw_green, hw_tot, hw_list = 0, 0, []
+                        for s in NIFTY_HEAVYWEIGHTS:
+                            col = f"{s}.NS"
+                            if col in closes.columns and closes[col].dropna().shape[0] >= 2:
+                                vals = closes[col].dropna()
+                                prev_v, last_v = float(vals.iloc[-2]), float(vals.iloc[-1])
+                                if prev_v > 0:
+                                    pc = ((last_v - prev_v) / prev_v) * 100.0
+                                    hw_tot += 1
+                                    if pc > 0:
+                                        hw_green += 1
+                                    hw_list.append({"symbol": s, "ltp": round(last_v, 2), "pchange": round(pc, 2)})
+                        if hw_tot > 0:
+                            info["heavyweights_green"] = hw_green
+                            info["heavyweights_total"] = hw_tot
+                            info["heavyweight_leaders"] = sorted(hw_list, key=lambda x: abs(x["pchange"]), reverse=True)[:5]
+            except Exception:
+                pass
+
         # 4. Compute Intraday NIFTY 50 VWAP (and fallback Spot/VIX if cloud IP throttled) via 5m `^NSEI`
         try:
             n_5m = yf.Ticker("^NSEI").history(period="2d", interval="5m")
@@ -405,16 +432,16 @@ class NseBseMcpClient:
 
         lot_size = self.get_lot_size("NIFTY")
 
-        # Primary: Pull live NSE V3 Option Chain via `nse_compile_option_chain` + `nse_filtered_option_chain`
+        # Primary: Pull live NSE V3 Option Chain via single compact `nse_filtered_option_chain` call
+        # (Avoids 3,500-word response-limiter metadata truncation and back-to-back /option-chain-v3 WAF blocks)
         try:
-            compiled = self.call_tool("nse_compile_option_chain", {"symbol": "NIFTY", "expiry": selected_expiry})
             filtered = self.call_tool(
                 "nse_filtered_option_chain",
-                {"symbol": "NIFTY", "expiry": selected_expiry, "strike_range": 6},
+                {"symbol": "NIFTY", "expiry": selected_expiry, "strike_range": 10},
             )
             if isinstance(filtered, dict) and isinstance(filtered.get("data"), list) and len(filtered["data"]) >= 5:
-                underlying = float(filtered.get("underlyingValue") or (compiled or {}).get("underlying") or spot_hint or 0)
-                atm = float(filtered.get("atmStrike") or (compiled or {}).get("atm") or (50 * round(underlying / 50)))
+                underlying = float(filtered.get("underlyingValue") or spot_hint or 0)
+                atm = float(filtered.get("atmStrike") or (50 * round(underlying / 50)))
                 strikes_out = []
                 for row in filtered["data"]:
                     ce = row.get("CE") or {}
@@ -436,6 +463,25 @@ class NseBseMcpClient:
                             "pe_vol": int(pe.get("totalTradedVolume") or 0),
                         }
                     )
+                tot_ce_oi = sum(s["ce_oi"] for s in strikes_out)
+                tot_pe_oi = sum(s["pe_oi"] for s in strikes_out)
+                pcr = round(tot_pe_oi / max(1, tot_ce_oi), 2) if (tot_ce_oi + tot_pe_oi) > 0 else 1.0
+                call_wall = max(strikes_out, key=lambda s: s["ce_oi"])["strike"] if strikes_out else (atm + 200)
+                put_floor = max(strikes_out, key=lambda s: s["pe_oi"])["strike"] if strikes_out else (atm - 200)
+                best_pain_strike = atm
+                best_pain_loss = None
+                for cand in strikes_out:
+                    ks = cand["strike"]
+                    loss = sum(
+                        max(0.0, ks - s["strike"]) * s["ce_oi"] + max(0.0, s["strike"] - ks) * s["pe_oi"]
+                        for s in strikes_out
+                    )
+                    if best_pain_loss is None or loss < best_pain_loss:
+                        best_pain_loss = loss
+                        best_pain_strike = ks
+                # Keep central 13 strikes around ATM for clean UI & candidate scan
+                strikes_central = sorted(strikes_out, key=lambda s: abs(s["strike"] - atm))[:13]
+                strikes_central.sort(key=lambda s: s["strike"])
                 return {
                     "symbol": "NIFTY",
                     "underlying": round(underlying, 2),
@@ -443,15 +489,15 @@ class NseBseMcpClient:
                     "all_expiries": expiries[:4],
                     "lot_size": lot_size,
                     "atm_strike": atm,
-                    "pcr": float((compiled or {}).get("pcr") or 1.0),
-                    "max_pain": float((compiled or {}).get("maxpain") or atm),
-                    "call_oi_wall": float((compiled or {}).get("maxCoi") or (atm + 200)),
-                    "put_oi_floor": float((compiled or {}).get("maxPoi") or (atm - 200)),
-                    "strikes": strikes_out,
+                    "pcr": pcr,
+                    "max_pain": float(best_pain_strike),
+                    "call_oi_wall": float(call_wall),
+                    "put_oi_floor": float(put_floor),
+                    "strikes": strikes_central,
                     "source": "nse-bse-mcp (NSE V3 Option Chain)",
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[MCP-WARN] nse_filtered_option_chain fallback triggered: {exc}", flush=True)
 
         # Cloud-IP Fallback: Calibrate Black-Scholes strikes directly from live NIFTY 50 Spot + Live India VIX
         spot = float(spot_hint or 24000.0)

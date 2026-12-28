@@ -714,6 +714,7 @@
     function renderState(data) {
       const c = data.computed || {};
       const m = data.market_snapshot || {};
+      const ps = data.pipeline_stages || {};
       const initCap = Number(data.initial_capital || 20000);
 
       let runnerStatusHtml = "";
