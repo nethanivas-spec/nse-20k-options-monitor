@@ -50,10 +50,27 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-models-v1-finbert-qwen25
 
-      - name: Install Python dependencies & nse-bse-mcp
+      - name: Cache Python .venv & Global npm (nse-bse-mcp)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .venv
+            ~/.npm-global
+            ~/.npm
+          key: runtime-deps-py311-node22-${{ hashFiles('requirements.txt') }}-mcp015
+
+      - name: Install Python dependencies & nse-bse-mcp (fast cache-aware)
         run: |
-          pip install -r requirements.txt
-          npm install -g nse-bse-mcp@0.1.5
+          if [ ! -x ".venv/bin/python" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -r requirements.txt
+          fi
+          echo "$PWD/.venv/bin" >> $GITHUB_PATH
+          if [ ! -x "$HOME/.npm-global/bin/nse-bse-mcp" ]; then
+            npm install -g --prefix "$HOME/.npm-global" nse-bse-mcp@0.1.5
+          fi
+          echo "$HOME/.npm-global/bin" >> $GITHUB_PATH
 
       - name: Configure Git bot identity for encrypted state sync
         run: |
@@ -99,10 +116,27 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-models-v1-finbert-qwen25
 
-      - name: Install Python dependencies & nse-bse-mcp
+      - name: Restore Python .venv & Global npm (nse-bse-mcp)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .venv
+            ~/.npm-global
+            ~/.npm
+          key: runtime-deps-py311-node22-${{ hashFiles('requirements.txt') }}-mcp015
+
+      - name: Install Python dependencies & nse-bse-mcp (fast ~5s on cache hit)
         run: |
-          pip install -r requirements.txt
-          npm install -g nse-bse-mcp@0.1.5
+          if [ ! -x ".venv/bin/python" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -r requirements.txt
+          fi
+          echo "$PWD/.venv/bin" >> $GITHUB_PATH
+          if [ ! -x "$HOME/.npm-global/bin/nse-bse-mcp" ]; then
+            npm install -g --prefix "$HOME/.npm-global" nse-bse-mcp@0.1.5
+          fi
+          echo "$HOME/.npm-global/bin" >> $GITHUB_PATH
 
       - name: Configure Git bot identity
         run: |

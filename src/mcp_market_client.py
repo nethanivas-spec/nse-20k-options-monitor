@@ -65,6 +65,19 @@ def _next_nse_nifty_expiries(ref_dt: datetime, count: int = 3) -> List[str]:
     return out
 
 
+def parse_nse_chain_timestamp_ist(ts_str: str) -> Optional[datetime]:
+    """Parses NSE option-chain `records.timestamp` (e.g. '28-Dec-2026 10:32:41') as Asia/Kolkata datetime."""
+    s = (ts_str or "").strip()
+    if not s:
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%d-%B-%Y %H:%M:%S"):
+        try:
+            return IST.localize(datetime.strptime(s, fmt))
+        except ValueError:
+            continue
+    return None
+
+
 class NseBseMcpClient:
     """Client for bshada/nse-bse-mcp Streamable HTTP server focused on NSE Spot & Options."""
 
@@ -623,6 +636,7 @@ class NseBseMcpClient:
                 "underlying": round(underlying, 2),
                 "expiry": selected_expiry,
                 "chain_timestamp": str(filtered.get("timestamp") or ""),
+                "is_synthetic": False,
                 "all_expiries": expiries[:4],
                 "lot_size": lot_size,
                 "atm_strike": atm,
@@ -669,6 +683,8 @@ class NseBseMcpClient:
             "symbol": "NIFTY",
             "underlying": round(spot, 2),
             "expiry": selected_expiry,
+            "chain_timestamp": "",
+            "is_synthetic": True,
             "all_expiries": expiries[:4],
             "lot_size": lot_size,
             "atm_strike": atm,
@@ -687,8 +703,12 @@ class NseBseMcpClient:
         option_type: str,
         spot_hint: float,
         vix_hint: float,
-    ) -> Tuple[float, float]:
-        """Returns (live_premium, live_iv_pct) for an open held NIFTY option contract."""
+    ) -> Tuple[float, float, bool]:
+        """
+        Returns `(live_premium, live_iv_pct, is_synthetic_fallback)` for an open held NIFTY option contract.
+        Tier-3 Black-Scholes is permitted ONLY as emergency mark-to-market for an already-open position
+        and flags `is_synthetic_fallback=True` for trade ledger auditing.
+        """
         opt = option_type.upper()
         live_res = self._fetch_live_nse_v3_chain(expiry)
         if live_res is not None:
@@ -699,15 +719,15 @@ class NseBseMcpClient:
                     ltp = float(leg.get("lastPrice") or 0.0)
                     iv = float(leg.get("impliedVolatility") or vix_hint or 14.5)
                     if ltp > 0:
-                        return round(ltp, 2), round(iv, 2)
+                        return round(ltp, 2), round(iv, 2), False
 
-        # Fallback: mark-to-market via live spot + live India VIX Black-Scholes
+        # Emergency MTM Fallback for already-open position only
         now = datetime.now(IST)
         exp_dt = parse_nse_expiry_ist(expiry)
         t_years = max(300.0, (exp_dt - now).total_seconds()) / (365.0 * 86400.0)
         iv = max(9.0, float(vix_hint or 14.5))
         theo = max(0.5, round(bs_option_price(spot_hint, strike, t_years, 0.0675, iv / 100.0, opt), 2))
-        return theo, round(iv, 2)
+        return theo, round(iv, 2), True
 
     # ------------------------------------------------------------------
     # NSE Corporate Announcements & Circulars for Stage-3 News Cross-Check
@@ -785,8 +805,16 @@ class NseBseMcpClient:
         spot_info: Dict[str, Any],
         hist_df: pd.DataFrame,
         chain_bundle: Dict[str, Any],
+        ref_now_ist: Optional[datetime] = None,
     ) -> Tuple[bool, str]:
-        """Validates integrity of NIFTY 50 spot, historical OHLCV, and NSE Option Chain."""
+        """
+        Validates integrity of NIFTY 50 spot, historical OHLCV, and NSE Option Chain.
+        Also enforces two entry-eligibility integrity gates (`chain_bundle['entry_eligible']`):
+          1. Hard-blocks new `BUY` entries on Tier-3 synthetic Black-Scholes chains (`is_synthetic == True`).
+          2. Hard-blocks new `BUY` entries during market hours (`09:15–15:30 IST`) if NSE option chain
+             `records.timestamp` is missing or older than `180 seconds` (`is_stale == True`).
+        (Returns `ok=True` so open-position SL/Theta/15:15 square-off monitoring still executes safely.)
+        """
         spot = spot_info.get("nifty50")
         if not spot or float(spot) < 8000:
             return False, f"VERIFY_FAILED: Invalid NIFTY 50 spot ({spot})."
@@ -800,9 +828,49 @@ class NseBseMcpClient:
         if lot <= 0:
             return False, "VERIFY_FAILED: Invalid NSE F&O lot size."
 
+        now = ref_now_ist or datetime.now(IST)
+        if now.tzinfo is None:
+            now = IST.localize(now)
+        ist_min = now.hour * 60 + now.minute
+        in_live_session = (now.weekday() < 5) and ((9 * 60 + 15) <= ist_min <= (15 * 60 + 30))
+
+        is_synthetic = bool(chain_bundle.get("is_synthetic", False))
+        ts_raw = str(chain_bundle.get("chain_timestamp") or "").strip()
+        ts_dt = parse_nse_chain_timestamp_ist(ts_raw)
+        chain_age_sec: Optional[float] = (now - ts_dt).total_seconds() if ts_dt is not None else None
+
+        is_stale = False
+        if not is_synthetic and in_live_session:
+            if chain_age_sec is None or chain_age_sec > 180.0:
+                is_stale = True
+
+        entry_eligible = (not is_synthetic) and (not is_stale)
+        block_reason = ""
+        gate_tag = ""
+        if is_synthetic:
+            block_reason = (
+                "SYNTHETIC_CHAIN_ENTRY_BLOCKED: Live NSE V3 option chain unavailable "
+                "(Tier-3 Black-Scholes active) — new BUY entries fail-closed to WAIT."
+            )
+            gate_tag = " [NEW BUY BLOCKED: SYNTHETIC FALLBACK]"
+        elif is_stale:
+            age_lbl = f"{chain_age_sec:.0f}s old" if chain_age_sec is not None else "missing timestamp"
+            block_reason = (
+                f"STALE_CHAIN_ENTRY_BLOCKED: NSE option chain timestamp '{ts_raw or 'N/A'}' is {age_lbl} "
+                "(>180s limit during 09:15-15:30 IST) — new BUY entries fail-closed to WAIT."
+            )
+            gate_tag = f" [NEW BUY BLOCKED: STALE CHAIN ({age_lbl})]"
+
+        chain_bundle["is_synthetic"] = is_synthetic
+        chain_bundle["is_stale"] = is_stale
+        chain_bundle["chain_age_sec"] = round(chain_age_sec, 1) if chain_age_sec is not None else None
+        chain_bundle["entry_eligible"] = entry_eligible
+        chain_bundle["entry_block_reason"] = block_reason
+
+        ts_note = f", ChainTS={ts_raw} ({chain_age_sec:.0f}s)" if (ts_raw and chain_age_sec is not None) else ""
         msg = (
-            f"VERIFIED OK: NIFTY 50 @ {spot:,.2f} (VWAP {spot_info.get('nifty_vwap'):,.2f}, VIX {spot_info.get('india_vix')}) | "
+            f"VERIFIED OK{gate_tag}: NIFTY 50 @ {spot:,.2f} (VWAP {spot_info.get('nifty_vwap'):,.2f}, VIX {spot_info.get('india_vix')}) | "
             f"{len(hist_df)}d History | Expiry {chain_bundle['expiry']} (Lot={lot}, {len(valid_strikes)} strikes, "
-            f"PCR={chain_bundle['pcr']}, MaxPain={chain_bundle['max_pain']:,.0f}) via {chain_bundle['source']}."
+            f"PCR={chain_bundle['pcr']}, MaxPain={chain_bundle['max_pain']:,.0f}{ts_note}) via {chain_bundle['source']}."
         )
         return True, msg

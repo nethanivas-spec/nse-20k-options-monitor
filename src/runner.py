@@ -121,8 +121,9 @@ class NseOptionsOrchestrator:
             vix_hint=spot_info.get("india_vix"),
         )
         ok, verify_msg = self.mcp.verify_pulled_bundle(spot_info, hist_df, chain)
-        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 1] {'PASS' if ok else 'FAIL'}: {verify_msg}", flush=True)
-        self.ledger.update_pipeline_stage("stage_1_pull_verify", "PASS" if ok else "FAIL", verify_msg)
+        s1_status = ("PASS" if chain.get("entry_eligible", True) else "DEGRADED_NO_BUY") if ok else "FAIL"
+        print(f"[{now_ist().strftime('%H:%M:%S IST')}] [STAGE 1] {s1_status}: {verify_msg}", flush=True)
+        self.ledger.update_pipeline_stage("stage_1_pull_verify", s1_status, verify_msg)
 
         if not ok:
             self.ledger.log_thought("WARN", "STAGE1-VERIFY", verify_msg)
@@ -157,6 +158,9 @@ class NseOptionsOrchestrator:
             "ret_15m_pct": spot_info.get("ret_15m_pct", 0.0),
             "vwap_source": spot_info.get("vwap_source", "TypicalPrice"),
             "chain_timestamp": chain.get("chain_timestamp", ""),
+            "chain_age_sec": chain.get("chain_age_sec"),
+            "is_synthetic_chain": bool(chain.get("is_synthetic", False)),
+            "entry_eligible": bool(chain.get("entry_eligible", True)),
             "market_open": spot_info["market_open"],
             "regime": "UNKNOWN",
             "data_source": chain["source"],
@@ -169,19 +173,23 @@ class NseOptionsOrchestrator:
         open_pos = self.ledger.state.get("open_position")
         if open_pos:
             self.ledger.state["bot_status"] = f"HOLDING ({open_pos['contract_symbol']})"
-            live_prem, live_iv = self.mcp.lookup_specific_option_quote(
+            live_prem, live_iv, used_synth_mtm = self.mcp.lookup_specific_option_quote(
                 expiry=open_pos["expiry"],
                 strike=float(open_pos["strike"]),
                 option_type=open_pos["option_type"],
                 spot_hint=float(spot_info["nifty50"]),
                 vix_hint=float(spot_info.get("india_vix") or 14.5),
             )
+            if used_synth_mtm:
+                open_pos["synthetic_fallback_used"] = True
+                open_pos["synthetic_quote_polls"] = int(open_pos.get("synthetic_quote_polls") or 0) + 1
             ist_min = current_ist_minutes()
 
+            mtm_tag = " [SYNTHETIC MTM FALLBACK]" if used_synth_mtm else ""
             self.ledger.update_pipeline_stage(
                 "stage_2_research_analyze",
                 "ACTIVE_HOLD",
-                f"Monitoring held {open_pos['contract_symbol']} @ ₹{live_prem:.2f} (Spot {spot_info['nifty50']:,.2f}, IV {live_iv}%).",
+                f"Monitoring held {open_pos['contract_symbol']} @ ₹{live_prem:.2f}{mtm_tag} (Spot {spot_info['nifty50']:,.2f}, IV {live_iv}%).",
             )
 
             headlines = self.mcp.get_nse_market_news_headlines(days_back=2)
@@ -299,7 +307,7 @@ class NseOptionsOrchestrator:
             self.publish_state()
             return
 
-        if evaluation["action"] == "BUY" and evaluation.get("candidate"):
+        if evaluation["action"] == "BUY" and evaluation.get("candidate") and chain.get("entry_eligible", True) and not chain.get("is_synthetic", False):
             c = evaluation["candidate"]
             pos = self.ledger.open_option_buy(
                 underlying=c["underlying"],
@@ -386,7 +394,23 @@ class NseOptionsOrchestrator:
                 continue
 
             if now_m < parse_hhmm_to_minutes("14:35"):
-                self.run_five_stage_cycle(allow_new_entries=True)
+                # Pre-handoff entry blackout (12:15 - 12:25 IST before morning_session exits for afternoon_session):
+                # keeps monitoring open positions every 20s, but refuses brand-new BUY entries right before handoff.
+                in_handoff_blackout = (cutoff_min <= parse_hhmm_to_minutes("12:30")) and (
+                    now_m >= parse_hhmm_to_minutes("12:15")
+                )
+                if in_handoff_blackout:
+                    self.run_five_stage_cycle(allow_new_entries=False)
+                    if not self.ledger.state.get("open_position"):
+                        self.ledger.state["bot_status"] = "PRE_HANDOFF_BLACKOUT (12:15-12:25 IST)"
+                        self.ledger.update_pipeline_stage(
+                            "stage_5_action",
+                            "HANDOFF_BLACKOUT",
+                            "12:15-12:25 IST pre-handoff window: new BUY entries paused before afternoon runner takeover.",
+                        )
+                        self.publish_state()
+                else:
+                    self.run_five_stage_cycle(allow_new_entries=True)
                 sleep_s = 20 if self.ledger.state.get("open_position") else 45
                 time.sleep(sleep_s)
                 continue

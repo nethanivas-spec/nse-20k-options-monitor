@@ -498,6 +498,8 @@ class GrowwOptionsLedger:
         pos_dict["pending_peak_premium"] = round(premium, 2)
         pos_dict["llm_model_used"] = llm_model_used
         pos_dict["fallback_reason"] = fallback_reason
+        pos_dict["synthetic_fallback_used"] = False
+        pos_dict["synthetic_quote_polls"] = 0
         self.state["open_position"] = pos_dict
         self._append_equity_point(f"BUY {contract_sym} ({lots}L={qty}u @ ₹{premium:.2f})")
         self.log_thought(

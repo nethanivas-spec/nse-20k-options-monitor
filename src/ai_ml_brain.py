@@ -395,6 +395,10 @@ class NseOptionsBrain:
             "ce_score": round(ce_score, 4),
             "pe_score": round(pe_score, 4),
             "vwap_diff_pct": round(vwap_diff_pct, 2),
+            "entry_eligible": bool(chain_bundle.get("entry_eligible", not chain_bundle.get("is_synthetic", False))),
+            "entry_block_reason": str(chain_bundle.get("entry_block_reason") or ""),
+            "is_synthetic_chain": bool(chain_bundle.get("is_synthetic", False)),
+            "is_stale_chain": bool(chain_bundle.get("is_stale", False)),
             "candidates": candidates,
             "summary": summary,
         }
@@ -530,7 +534,17 @@ class NseOptionsBrain:
         """
         cands = research.get("candidates") or []
         if not cands:
-            return {"action": "WAIT", "reason": "No NSE option contract met ₹20,000 lot & liquidity rules."}
+            return {"action": "WAIT", "gate": "NO_AFFORDABLE_STRIKE", "reason": "No NSE option contract met ₹20,000 lot & liquidity rules."}
+
+        # Stage-1 Data Integrity Fail-Closed Gate: NEVER open a new BUY on Tier-3 synthetic or >180s stale option chain
+        if not research.get("entry_eligible", True):
+            blk_gate = "SYNTHETIC_CHAIN_BLOCK" if research.get("is_synthetic_chain") else "STALE_CHAIN_BLOCK"
+            return {
+                "action": "WAIT",
+                "candidate": cands[0],
+                "gate": blk_gate,
+                "reason": str(research.get("entry_block_reason") or "EVALUATION HOLD: Live NSE option chain required for new BUY entries."),
+            }
 
         # Hard Quantitative & Theta Guardrails (filter candidate aligned with active directional bias)
         bias = research.get("bias", "NEUTRAL_RANGE")
