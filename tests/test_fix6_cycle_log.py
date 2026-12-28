@@ -101,7 +101,7 @@ def test_cycle_log_included_in_local_git_sync_and_error_does_not_stop_trading(tm
     (repo / "data" / "ledger.enc").write_text("{}", encoding="utf-8")
     (repo / "data" / "cycles" / "2026-12-28.enc").write_text("{}", encoding="utf-8")
 
-    assert git_sync_encrypted_state(repo, "sync with cycles") is True
+    assert git_sync_encrypted_state(repo, "sync with cycles", include_cycles=True) is True
     ls_out = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "origin/main"], cwd=repo, text=True)
     assert "data/cycles/2026-12-28.enc" in ls_out
 
