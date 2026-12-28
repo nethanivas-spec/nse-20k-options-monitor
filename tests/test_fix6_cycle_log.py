@@ -40,6 +40,7 @@ def _make_orch(tmp_path: Path) -> NseOptionsOrchestrator:
     })
     orch.mcp.verify_pulled_bundle = MagicMock(return_value=(True, "OK"))
     orch.mcp.get_nse_market_news_headlines = MagicMock(return_value=[])
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(85.0, 13.5, False))
     orch.brain.train_nifty_models = MagicMock(return_value="trained")
     orch.brain.crosscheck_news = MagicMock(return_value={"sentiment": "neutral", "score": 0.0, "conflict": False, "severe_halt": False, "summary": "ok"})
     orch.brain.active_stack_label = "mock"
