@@ -237,7 +237,9 @@ class GrowwOptionsLedger:
             try:
                 loaded = load_encrypted_json(self.enc_path, self.passcode)
             except Exception as exc:
-                self.log_thought("WARN", "LEDGER", f"Could not decrypt ledger.enc: {exc}")
+                raise RuntimeError(
+                    f"FATAL: Failed to decrypt/parse existing {self.enc_path}; aborting so ledger is never overwritten: {exc}"
+                ) from exc
         if loaded is None and self.plain_path.exists():
             try:
                 loaded = json.loads(self.plain_path.read_text(encoding="utf-8"))
