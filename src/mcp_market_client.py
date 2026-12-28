@@ -783,6 +783,7 @@ class NseBseMcpClient:
             "iepf",
             "compliance certificate",
         )
+        boilerplate_pattern = re.compile(r"\b(?:" + "|".join(re.escape(bp) for bp in boilerplate_noise) + r")\b")
 
         end_dt = datetime.now(IST)
         start_dt = end_dt - timedelta(days=max(1, int(days_back)))
@@ -810,8 +811,7 @@ class NseBseMcpClient:
                         desc = str(r.get("desc") or r.get("subject") or "").strip()
                         att = str(r.get("attchmntText") or "").strip()
                         line = f"[{comp}] {desc} - {att}".strip(" -")
-                        low_line = f" {line.lower()} "
-                        if any(bp in low_line for bp in boilerplate_noise):
+                        if boilerplate_pattern.search(line.lower()):
                             continue
                         if len(line) > 12 and line not in headlines:
                             headlines.append(line[:220])
