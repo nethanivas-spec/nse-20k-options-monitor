@@ -50,6 +50,7 @@ SEVERE_RISK_KEYWORDS = (
     "circuit breaker", "trading halt", "war", "default", "emergency rate hike",
     "fraud", "sebi ban", "insolvency",
 )
+_SEVERE_RISK_PATTERN = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in SEVERE_RISK_KEYWORDS) + r")\b")
 
 BOILERPLATE_FILING_NOISE = (
     "trading window", "loss of share certificate", "duplicate share",
@@ -464,7 +465,7 @@ class NseOptionsBrain:
             }
 
         joined = " ".join(clean_headlines).lower()
-        severe_halt = any(k in joined for k in SEVERE_RISK_KEYWORDS)
+        severe_halt = bool(_SEVERE_RISK_PATTERN.search(joined))
 
         pipe = self._ensure_finbert()
         avg_score = 0.0
