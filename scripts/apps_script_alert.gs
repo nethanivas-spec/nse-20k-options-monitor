@@ -56,12 +56,24 @@ function parseIstHint_(hintStr) {
   return isNaN(d.getTime()) ? null : d;
 }
 
+function getGithubHeaders_() {
+  var headers = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+  var token = PropertiesService.getScriptProperties().getProperty("GH_ACTIONS_TOKEN");
+  if (token && token.trim()) {
+    headers["Authorization"] = "Bearer " + token.trim();
+  }
+  return headers;
+}
+
 function checkWorkflowStatus_(todayIst) {
   var url = "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME +
     "/actions/workflows/" + WORKFLOW_FILE + "/runs?per_page=5";
   var resp = UrlFetchApp.fetch(url, {
     muteHttpExceptions: true,
-    headers: { "Accept": "application/vnd.github+json" }
+    headers: getGithubHeaders_()
   });
   if (resp.getResponseCode() !== 200) {
     return { ok: false, reason: "GitHub API returned HTTP " + resp.getResponseCode() };
@@ -173,7 +185,7 @@ function triggerMorningSession_() {
     "/actions/workflows/" + WORKFLOW_FILE + "/runs?per_page=5";
   var runsResp = UrlFetchApp.fetch(runsUrl, {
     muteHttpExceptions: true,
-    headers: { "Accept": "application/vnd.github+json" }
+    headers: getGithubHeaders_()
   });
   if (runsResp.getResponseCode() === 200) {
     var runsData = JSON.parse(runsResp.getContentText());

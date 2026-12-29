@@ -656,50 +656,66 @@ const fs = require('fs');
 const vm = require('vm');
 const code = fs.readFileSync(process.argv[1], 'utf8');
 
-function runCase(runs) {
+function runCase(runs, token) {
+  const logs = [];
+  const calls = [];
   const ctx = {
     console,
     Date,
     JSON,
-    Logger: { log: () => {} },
+    Logger: { log: (m) => logs.push(String(m)) },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => (k === 'GH_ACTIONS_TOKEN' ? (token || null) : null)
+      })
+    },
     Utilities: {
       formatDate: (d) => d.toISOString().slice(0, 10)
     },
     UrlFetchApp: {
-      fetch: () => ({
-        getResponseCode: () => 200,
-        getContentText: () => JSON.stringify({ workflow_runs: runs })
-      })
+      fetch: (url, opts) => {
+        calls.push({ url, hasAuth: Boolean(opts && opts.headers && opts.headers.Authorization) });
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ workflow_runs: runs })
+        };
+      }
     }
   };
   vm.createContext(ctx);
   vm.runInContext(code, ctx);
-  return ctx.checkWorkflowStatus_("2026-12-29");
+  const res = ctx.checkWorkflowStatus_("2026-12-29");
+  const tokenLeaked = token ? logs.some((l) => l.includes(token)) : false;
+  return { res, calls, tokenLeaked };
 }
 
 const out = {
   waiting_then_active: runCase([
     { status: "waiting", conclusion: null, created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
     { status: "in_progress", conclusion: null, created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
-  ]),
+  ], "FAKE_ALERT_TOK_999"),
   failed_backup_then_active: runCase([
     { status: "completed", conclusion: "cancelled", created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
     { status: "in_progress", conclusion: null, created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
-  ]),
+  ], "FAKE_ALERT_TOK_999"),
   all_failed: runCase([
     { status: "completed", conclusion: "failure", created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
     { status: "completed", conclusion: "cancelled", created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
-  ])
+  ], "FAKE_ALERT_TOK_999")
 };
 console.log(JSON.stringify(out));
 """
     proc = subprocess.run([node, "-e", harness, str(gs_path)], capture_output=True, text=True, check=True)
     res = json.loads(proc.stdout.strip())
-    assert res["waiting_then_active"]["ok"] is True
-    assert res["waiting_then_active"]["status"] == "in_progress"
-    assert res["failed_backup_then_active"]["ok"] is True
-    assert res["failed_backup_then_active"]["status"] == "in_progress"
-    assert res["all_failed"]["ok"] is False
+    assert res["waiting_then_active"]["res"]["ok"] is True
+    assert res["waiting_then_active"]["res"]["status"] == "in_progress"
+    assert res["waiting_then_active"]["calls"][0]["hasAuth"] is True
+    assert res["waiting_then_active"]["tokenLeaked"] is False
+    assert res["failed_backup_then_active"]["res"]["ok"] is True
+    assert res["failed_backup_then_active"]["res"]["status"] == "in_progress"
+    assert res["failed_backup_then_active"]["calls"][0]["hasAuth"] is True
+    assert res["all_failed"]["res"]["ok"] is False
+    assert res["all_failed"]["calls"][0]["hasAuth"] is True
 
 
 def test_apps_script_trigger_morning_session_node_vm() -> None:
@@ -785,18 +801,20 @@ console.log(JSON.stringify(out));
     assert len(res["holiday"]["calls"]) == 0
     assert res["holiday"]["tokenLeaked"] is False
 
-    # 2. Already running skip -> checked runs, NO dispatch call
+    # 2. Already running skip -> checked runs WITH auth header, NO dispatch call
     assert res["already_running"]["result"]["dispatched"] is False
     assert res["already_running"]["result"]["reason"] == "already_active_or_queued"
     assert len(res["already_running"]["calls"]) == 1
+    assert res["already_running"]["calls"][0]["hasAuth"] is True
     assert res["already_running"]["tokenLeaked"] is False
 
-    # 3. Normal dispatch -> POST with exact mode="session" payload, auth header present, token never logged
+    # 3. Normal dispatch -> POST with exact mode="session" payload, auth header present on BOTH GET & POST, token never logged
     nd = res["normal_dispatch"]
     assert nd["result"]["dispatched"] is True
     assert nd["result"]["statusCode"] == 204
     assert nd["tokenLeaked"] is False
     assert len(nd["calls"]) == 2
+    assert nd["calls"][0]["hasAuth"] is True
     post = nd["calls"][1]
     assert post["method"] == "post"
     assert post["url"].endswith("/actions/workflows/indian_1k_mock_test.yml/dispatches")
