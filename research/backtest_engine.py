@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from research.sim_clock import frozen_historical_clock, make_ist_dt
 from src.exit_logic import evaluate_position_exit
 from src.groww_broker import calculate_nse_option_charges
 
@@ -353,17 +354,19 @@ def _replay_frozen_strategy(
             track["ltp"].astype(float).tolist(),
             track["underlying_spot_price"].astype(float).tolist(),
         ):
-            ts_str = f"{d} {int(m)//60:02d}:{int(m)%60:02d}:00 IST"
-            trig, _, _ = evaluate_position_exit(
-                pos,
-                live_premium=bar_close,
-                live_spot=bar_spot,
-                live_iv=None,
-                allow_price_triggers=True,
-                severe_news_halt=False,
-                roundtrip_fee_pts_fn=lambda e, h, q: roundtrip_fee_pts(e, h, q, stt_rate),
-                eval_time_ist_str=ts_str,
-            )
+            bar_dt = make_ist_dt(d, int(m))
+            ts_str = bar_dt.strftime("%Y-%m-%d %H:%M:%S IST")
+            with frozen_historical_clock(bar_dt):
+                trig, _, _ = evaluate_position_exit(
+                    pos,
+                    live_premium=bar_close,
+                    live_spot=bar_spot,
+                    live_iv=None,
+                    allow_price_triggers=True,
+                    severe_news_halt=False,
+                    roundtrip_fee_pts_fn=lambda e, h, q: roundtrip_fee_pts(e, h, q, stt_rate),
+                    eval_time_ist_str=ts_str,
+                )
             exit_raw = bar_close
             if trig:
                 exit_reason = trig
