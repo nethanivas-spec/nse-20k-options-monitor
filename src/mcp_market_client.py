@@ -28,6 +28,7 @@ import pytz
 import requests
 import yfinance as yf
 
+from .nse_holidays import is_static_nse_holiday
 from .theta_decay import bs_option_price, parse_nse_expiry_ist
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -226,6 +227,8 @@ class NseBseMcpClient:
     # ------------------------------------------------------------------
 
     def is_nse_holiday(self, date_str: str) -> bool:
+        if is_static_nse_holiday(date_str):
+            return True
         try:
             data = self.call_tool("nse_holidays", {"type": "trading"})
             raw_str = json.dumps(data) if not isinstance(data, str) else data

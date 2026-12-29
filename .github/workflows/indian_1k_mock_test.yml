@@ -2,8 +2,10 @@ name: ₹20,000 NSE Options 5-Stage AI Mock Test (09:00-15:35 IST)
 
 on:
   schedule:
-    # 03:05 UTC = 08:35 AM IST, Monday through Friday (absorbs 20-25 min GitHub cron jitter before 09:00-09:15 IST)
-    - cron: '5 3 * * 1-5'
+    # BACKUP ONLY: Primary trigger is Google Cloud Scheduler at 08:35 IST (Asia/Kolkata).
+    # Offset +10m to 03:15 UTC = 08:45 IST, Mon-Fri.
+    # Workflow concurrency queue + ledger session_completed guard prevent double trading.
+    - cron: '15 3 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:

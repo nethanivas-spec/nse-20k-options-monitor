@@ -20,8 +20,10 @@ from typing import Optional
 
 from .ai_ml_brain import NseOptionsBrain
 from .crypto_publisher import save_encrypted_json
+from .daily_report import format_public_markdown_summary, generate_report_for_date
 from .groww_broker import GrowwOptionsLedger, now_ist, today_ist_str
 from .mcp_market_client import NseBseMcpClient
+from .signal_tracker import SignalTracker
 
 MAX_TRADES_PER_DAY = 2
 DAILY_MAX_LOSS_INR = -1200.0  # Max -6% of ₹20,000 principal in any single session
@@ -52,10 +54,14 @@ def git_sync_encrypted_state(
             led_bytes = enc_led.read_bytes() if enc_led.exists() else None
 
             cycles_dir = repo_root / "data" / "cycles"
-            cycle_backups: dict[Path, bytes] = {}
-            if include_cycles and cycles_dir.exists():
-                for cf in cycles_dir.glob("*.enc"):
-                    cycle_backups[cf] = cf.read_bytes()
+            signals_dir = repo_root / "data" / "signals"
+            reports_dir = repo_root / "data" / "reports"
+            extra_backups: dict[Path, bytes] = {}
+            if include_cycles:
+                for extra_dir in (cycles_dir, signals_dir, reports_dir):
+                    if extra_dir.exists():
+                        for ef in extra_dir.glob("*.enc"):
+                            extra_backups[ef] = ef.read_bytes()
 
             # Abort any interrupted rebase and sync cleanly with origin/main so state pushes never conflict
             subprocess.run(["git", "rebase", "--abort"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -71,13 +77,15 @@ def git_sync_encrypted_state(
                 enc_led.parent.mkdir(parents=True, exist_ok=True)
                 enc_led.write_bytes(led_bytes)
             if include_cycles:
-                for cf, cbytes in cycle_backups.items():
-                    cf.parent.mkdir(parents=True, exist_ok=True)
-                    cf.write_bytes(cbytes)
+                for ef, ebytes in extra_backups.items():
+                    ef.parent.mkdir(parents=True, exist_ok=True)
+                    ef.write_bytes(ebytes)
 
             subprocess.run(["git", "add", "docs/encrypted_state.json", "data/ledger.enc"], cwd=repo_root, check=True)
-            if include_cycles and cycles_dir.exists():
-                subprocess.run(["git", "add", "data/cycles"], cwd=repo_root, check=False)
+            if include_cycles:
+                for extra_dir_name, extra_dir in (("data/cycles", cycles_dir), ("data/signals", signals_dir), ("data/reports", reports_dir)):
+                    if extra_dir.exists():
+                        subprocess.run(["git", "add", extra_dir_name], cwd=repo_root, check=False)
             diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo_root)
             if diff.returncode == 0:
                 return True
@@ -110,6 +118,7 @@ class NseOptionsOrchestrator:
         self.allow_new_entries = allow_new_entries
 
         self.ledger = GrowwOptionsLedger(state_dir=self.state_dir, passcode=passcode)
+        self.signal_tracker = SignalTracker(state_dir=self.state_dir, passcode=passcode)
         self.mcp = NseBseMcpClient(local_repo_dir=repo_root / "nse-bse-mcp", auto_start=True)
         self.brain = NseOptionsBrain(llm_mode=llm_mode)
         self._trained_today: Optional[str] = None
@@ -478,6 +487,41 @@ class NseOptionsOrchestrator:
                 )
 
         try:
+            self.signal_tracker.update_open_signals(
+                chain.get("strikes") or [],
+                is_synthetic=bool(chain.get("is_synthetic", False)),
+                time_ist=now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+                is_eod=False,
+            )
+            sig_cand = evaluation.get("candidate")
+            if sig_cand:
+                is_taken = final_gate == "EXECUTED_BUY"
+                self.signal_tracker.record_signal(
+                    contract=str(sig_cand["contract"]),
+                    expiry=str(sig_cand.get("expiry") or chain.get("expiry") or ""),
+                    strike=float(sig_cand["strike"]),
+                    option_type=str(sig_cand["option_type"]),
+                    lot_size=int(sig_cand.get("lot_size") or chain.get("lot_size") or 65),
+                    price=float(sig_cand["ltp"]),
+                    scores={
+                        "ce_score": research.get("ce_score"),
+                        "pe_score": research.get("pe_score"),
+                        "ml_win_prob": sig_cand.get("ml_win_prob"),
+                        "lgbm_prior_ce": research.get("lgbm_prior_ce"),
+                        "lgbm_prior_pe": research.get("lgbm_prior_pe"),
+                    },
+                    taken=is_taken,
+                    gate=final_gate,
+                    rejection_reason=None if is_taken else final_reason,
+                    data_source=str(chain.get("source") or ""),
+                    quote_time=str(chain.get("chain_timestamp") or ""),
+                    is_synthetic=bool(chain.get("is_synthetic", False)),
+                    time_ist=now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+                )
+        except Exception as exc:
+            print(f"[SIGNAL-LOG-WARN] {exc}", flush=True)
+
+        try:
             aq = research.get("atm_quote") or {}
             self.ledger.append_cycle_log(
                 {
@@ -521,6 +565,17 @@ class NseOptionsOrchestrator:
             self.ledger.state["bot_status"] = "SLEEPING_NSE_HOLIDAY"
             self.ledger.log_thought("INFO", "SCHEDULE", f"{today} is an official NSE trading holiday — skipping session.")
             self.publish_state(force_git_push=True)
+            return
+
+        scorecard_today = (self.ledger.state.get("daily_scorecard") or {}).get(today) or {}
+        if scorecard_today.get("session_completed"):
+            self.ledger.state["bot_status"] = "SESSION_ALREADY_COMPLETED_SKIP"
+            self.ledger.log_thought(
+                "INFO",
+                "SCHEDULE",
+                f"Duplicate trigger ignored: session {today} is already marked completed.",
+            )
+            self.publish_state(force_git_push=False)
             return
 
         if not self.ledger.register_trading_session(today):
@@ -587,12 +642,38 @@ class NseOptionsOrchestrator:
         if cutoff_min >= parse_hhmm_to_minutes("15:30"):
             self.ledger.state["bot_status"] = "MARKET_CLOSED_AUTO_SHUTDOWN"
             self.ledger._append_equity_point(f"EOD Close ({today})")
+            self.ledger.state.setdefault("daily_scorecard", {}).setdefault(today, {})["session_completed"] = True
             self.ledger.log_thought(
                 "INFO",
                 "EOD",
                 f"NSE Options Session {today} complete. Net Equity: ₹{self.ledger.current_net_equity():,.2f} "
                 f"(BUY Charges ₹{self.ledger.state['total_buy_charges_paid']:.2f} + SELL Charges ₹{self.ledger.state['total_sell_charges_paid']:.2f}).",
             )
+            try:
+                self.signal_tracker.update_open_signals(
+                    [],
+                    is_synthetic=False,
+                    time_ist=now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+                    is_eod=True,
+                    date_str=today,
+                )
+            except Exception as exc:
+                print(f"[SIGNAL-EOD-WARN] {exc}", flush=True)
+            try:
+                self.ledger.save(keep_local_plain=False)
+                report = generate_report_for_date(
+                    state_dir=self.state_dir,
+                    passcode=self.passcode,
+                    date_str=today,
+                )
+                md = format_public_markdown_summary(report)
+                print(md, flush=True)
+                summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+                if summary_file:
+                    with open(summary_file, "a", encoding="utf-8") as f:
+                        f.write("\n" + md + "\n")
+            except Exception as exc:
+                print(f"[DAILY-REPORT-WARN] {exc}", flush=True)
         else:
             self.ledger.state["bot_status"] = "MIDDAY_SESSION_HANDOFF"
         self.publish_state(force_git_push=True, require_push_success=True)
