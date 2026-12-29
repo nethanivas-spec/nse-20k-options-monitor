@@ -129,6 +129,7 @@ class NseOptionsOrchestrator:
         self._news_thread: Optional[threading.Thread] = None
         self._news_result_box: Optional[dict] = None
         self._news_error_box: Optional[Exception] = None
+        self._news_trade_id: Optional[str] = None
 
     def publish_state(self, force_git_push: bool = False, require_push_success: bool = False) -> bool:
         self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
@@ -286,6 +287,7 @@ class NseOptionsOrchestrator:
                 self._update_signals_while_holding(
                     open_pos, live_spot, live_prem, live_iv, used_synth_mtm, bool(news.get("severe_halt", False))
                 )
+                self._clear_buffered_news()
                 self.publish_state(force_git_push=True)
             else:
                 self.ledger.update_pipeline_stage(
@@ -482,6 +484,7 @@ class NseOptionsOrchestrator:
                         fallback_reason=str(evaluation.get("fallback_reason") or "none"),
                     )
                     if pos:
+                        self._clear_buffered_news()
                         self.ledger.state["bot_status"] = f"HOLDING ({pos['contract_symbol']})"
                         final_gate = "EXECUTED_BUY"
                         final_reason = f"BOUGHT {pos['contract_symbol']} ({pos['qty']} qty @ ₹{pos['entry_premium']:.2f}, BUY Charge ₹{pos['buy_market_charges']:.2f})."
@@ -580,25 +583,39 @@ class NseOptionsOrchestrator:
 
         self.publish_state(force_git_push=force_push_now)
 
+    def _clear_buffered_news(self) -> None:
+        """Clears buffered holding-news state on position open/close so stale halts never carry over."""
+        self._news_result_box = None
+        self._news_error_box = None
+        self._news_trade_id = None
+        if self._news_thread is not None and not self._news_thread.is_alive():
+            self._news_thread = None
+
     def _check_holding_news_with_timeout(self, option_type: str, timeout_sec: float = HOLD_NEWS_TIMEOUT_SEC) -> dict:
         """
         Runs holding news cross-check in a daemon=True thread with a strict timeout (<= 5s),
-        an in-flight guard (never stacks threads), and a result buffer so a late
-        `severe_halt=True` finishing after 5s is consumed on the very next poll (never dropped).
+        an in-flight guard (never stacks threads), and a trade-scoped result buffer so a late
+        `severe_halt=True` finishing after 5s is consumed on the next poll of the SAME trade
+        (and never leaks across closed/reopened trades).
         """
+        current_trade_id = (self.ledger.state.get("open_position") or {}).get("trade_id")
+
         # 1. Drain any result that finished in the background after a previous 5s timeout
         if self._news_thread is not None and not self._news_thread.is_alive():
             buffered = self._news_result_box
             buffered_err = self._news_error_box
+            buffered_tid = self._news_trade_id
             self._news_thread = None
             self._news_result_box = None
             self._news_error_box = None
-            if buffered is not None:
-                return buffered
-            if buffered_err is not None:
-                msg = f"Holding news check failed ({type(buffered_err).__name__}): {buffered_err}"
-                self.ledger.log_thought("WARN", "NEWS-ERR", msg)
-                return {"conflict": False, "severe_halt": False, "summary": msg}
+            self._news_trade_id = None
+            if buffered_tid == current_trade_id:
+                if buffered is not None:
+                    return buffered
+                if buffered_err is not None:
+                    msg = f"Holding news check failed ({type(buffered_err).__name__}): {buffered_err}"
+                    self.ledger.log_thought("WARN", "NEWS-ERR", msg)
+                    return {"conflict": False, "severe_halt": False, "summary": msg}
 
         if self._news_thread is not None and self._news_thread.is_alive():
             msg = "Previous holding news check still running — skipping to avoid stacking threads."
@@ -609,14 +626,18 @@ class NseOptionsOrchestrator:
             try:
                 headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
                 res = self.brain.crosscheck_news(headlines, option_type)
-                self._news_result_box = (
-                    res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
-                )
+                # Only store result if this trade is still the active owner of the slot
+                if self._news_trade_id == current_trade_id:
+                    self._news_result_box = (
+                        res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
+                    )
             except Exception as exc:
-                self._news_error_box = exc
+                if self._news_trade_id == current_trade_id:
+                    self._news_error_box = exc
 
         self._news_result_box = None
         self._news_error_box = None
+        self._news_trade_id = current_trade_id
         t = threading.Thread(target=_fetch_and_score, name="holding-news-check", daemon=True)
         self._news_thread = t
         t.start()
@@ -632,6 +653,7 @@ class NseOptionsOrchestrator:
         self._news_thread = None
         self._news_result_box = None
         self._news_error_box = None
+        self._news_trade_id = None
         if err is not None:
             msg = f"Holding news check failed ({type(err).__name__}): {err}"
             self.ledger.log_thought("WARN", "NEWS-ERR", msg)

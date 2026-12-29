@@ -194,3 +194,59 @@ def test_news_headlines_total_wall_clock_budget_under_5s() -> None:
     assert calls["n"] < 6
     assert elapsed <= 5.5
 
+
+def test_stale_buffered_halt_cleared_on_close_and_open(tmp_path: Path) -> None:
+    orch = _make_orch_with_open_pos(tmp_path)
+
+    # Simulate a stale buffered severe_halt left over from Trade 1
+    orch._news_result_box = {"conflict": True, "severe_halt": True, "summary": "Stale halt"}
+    orch._news_trade_id = orch.ledger.state["open_position"]["trade_id"]
+
+    # Closing Trade 1 via SL must clear the buffered halt
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(78.0, 14.0, False))
+    fake_now = IST.localize(datetime(2026, 12, 29, 11, 0, 0))
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+
+    assert orch.ledger.state["open_position"] is None
+    assert orch._news_result_box is None
+    assert orch._news_error_box is None
+    assert orch._news_trade_id is None
+
+    # Open Trade 2 and confirm a clean news check does NOT inherit any stale halt
+    orch.ledger.open_option_buy(
+        underlying="NIFTY",
+        expiry="05-Jan-2027",
+        strike=25300.0,
+        option_type="CE",
+        lot_size=65,
+        lots=1,
+        premium=100.0,
+        spot=25300.0,
+        iv_pct=14.0,
+        stop_loss_premium=82.41,
+        target_premium=132.66,
+        ml_confidence=0.60,
+        finbert_sentiment="neutral",
+        finbert_score=0.0,
+        ai_thesis="trade 2",
+    )
+    orch._clear_buffered_news()
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(100.0, 14.0, False))
+    orch.mcp.get_nse_market_news_headlines = MagicMock(return_value=["Normal news"])
+    orch.brain.crosscheck_news = MagicMock(return_value={"conflict": False, "severe_halt": False, "summary": "ok"})
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+
+    assert orch.ledger.state["open_position"] is not None
+
+
