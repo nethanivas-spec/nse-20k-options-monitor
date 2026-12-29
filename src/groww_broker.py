@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 import pytz
 
 from .crypto_publisher import load_encrypted_json, save_encrypted_json
+from .exit_logic import evaluate_position_exit
 from .theta_decay import analyze_option_decay, evaluate_holding_decay_action, parse_nse_expiry_ist
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -583,103 +584,27 @@ class GrowwOptionsLedger:
         exit reason if SL, Target, Emergency News Halt, or Theta Decay protection triggers!
         """
         pos = self.state.get("open_position")
-        if not pos or live_premium <= 0:
-            return "NEWS_RISK_EMERGENCY_EXIT" if (pos and severe_news_halt) else None
+        if not pos:
+            return None
 
-        if not allow_price_triggers:
-            # Transient 403 skip window: preserve last verified market premium & skip SL/Target/Decay exits
-            pos["last_spot"] = round(live_spot, 2)
-            return "NEWS_RISK_EMERGENCY_EXIT" if severe_news_halt else None
+        def _rt_fee_pts(entry_p: float, high_p: float, qty: int) -> tuple[float, float]:
+            rt_info = estimate_option_roundtrip_charges(entry_p, high_p, qty)
+            return rt_info["breakeven_points_per_unit"], rt_info["total_roundtrip_charges"]
 
-        prev_spot = float(pos.get("last_spot") or live_spot)
-        prev_high = float(pos["highest_premium_seen"])
-        pos["last_premium"] = round(live_premium, 2)
-        pos["last_spot"] = round(live_spot, 2)
-
-        # Freak-tick filter on `highest_premium_seen`: jumps >6% in a single poll require either
-        # 2 consecutive ticks above `prev_high` OR corroborating Spot move (>=0.08% in option's favor)
-        if live_premium > prev_high:
-            jump_pct = (live_premium - prev_high) / max(1.0, prev_high)
-            spot_move_pct = ((live_spot - prev_spot) / max(1.0, prev_spot)) * 100.0
-            opt_side = str(pos.get("option_type", "CE")).upper()
-            spot_corroborated = (opt_side == "CE" and spot_move_pct >= 0.08) or (
-                opt_side == "PE" and spot_move_pct <= -0.08
-            )
-            two_tick_confirmed = float(pos.get("pending_peak_premium") or 0.0) > prev_high
-            if jump_pct <= 0.06 or spot_corroborated or two_tick_confirmed:
-                pos["highest_premium_seen"] = round(
-                    min(live_premium, float(pos.get("pending_peak_premium") or live_premium))
-                    if two_tick_confirmed and jump_pct > 0.06 and not spot_corroborated
-                    else live_premium,
-                    2,
-                )
-                pos["pending_peak_premium"] = round(live_premium, 2)
-            else:
-                pos["pending_peak_premium"] = round(live_premium, 2)
-        else:
-            pos["pending_peak_premium"] = round(live_premium, 2)
-
-        entry_p = float(pos["entry_premium"])
-        qty = int(pos["qty"])
-        confirmed_high = float(pos["highest_premium_seen"])
-        confirmed_gain_pct = ((confirmed_high - entry_p) / entry_p) * 100.0
-        rt_info = estimate_option_roundtrip_charges(entry_p, confirmed_high, qty)
-        fee_pts = rt_info["breakeven_points_per_unit"]
-
-        # Drive Trailing SL activation strictly from spike-confirmed `highest_premium_seen` (never unconfirmed 1-tick spikes)
-        if confirmed_gain_pct >= 14.0:
-            locked_sl = round(max(float(pos["stop_loss_premium"]), entry_p + fee_pts + (0.04 * entry_p)), 2)
-            if locked_sl > float(pos["stop_loss_premium"]):
-                pos["stop_loss_premium"] = locked_sl
-                if not pos.get("trailing_activated"):
-                    pos["trailing_activated"] = True
-                    self.log_thought(
-                        "INFO",
-                        "TRAIL-SL",
-                        f"{pos['contract_symbol']} confirmed peak +{confirmed_gain_pct:.1f}% -> Trailing SL raised to ₹{locked_sl:.2f} "
-                        f"(locks BUY+SELL charges ₹{rt_info['total_roundtrip_charges']:.2f} + gain).",
-                    )
-        if confirmed_gain_pct >= 24.0:
-            tight_sl = round(max(float(pos["stop_loss_premium"]), confirmed_high * 0.88), 2)
-            pos["stop_loss_premium"] = tight_sl
-
-        decay_prof = analyze_option_decay(
-            spot=live_spot,
-            strike=float(pos["strike"]),
-            premium=live_premium,
-            qty=qty,
-            expiry_str=pos["expiry"],
-            opt_type=pos["option_type"],
-            iv_pct=live_iv or float(pos.get("last_iv") or 15.0),
+        trigger, trail_msg, decay_msg = evaluate_position_exit(
+            pos,
+            live_premium=live_premium,
+            live_spot=live_spot,
+            live_iv=live_iv,
+            allow_price_triggers=allow_price_triggers,
+            severe_news_halt=severe_news_halt,
+            roundtrip_fee_pts_fn=_rt_fee_pts,
         )
-        pos["last_iv"] = decay_prof.iv_pct
-
-        decay_eval = evaluate_holding_decay_action(
-            entry_time_ist_str=pos["entry_time_ist"],
-            entry_premium=entry_p,
-            current_premium=live_premium,
-            entry_spot=float(pos["entry_spot"]),
-            current_spot=live_spot,
-            decay_profile=decay_prof,
-            trailing_activated=bool(pos.get("trailing_activated", False)),
-        )
-        pos["decay_status"] = decay_eval
-
-        # Priority 1: Hard / Trailing Stop-Loss
-        if live_premium <= float(pos["stop_loss_premium"]):
-            return "TRAILING_STOP_HIT" if pos.get("trailing_activated") else "STOP_LOSS_HIT"
-        # Priority 2: Profit Target
-        if live_premium >= float(pos["target_premium"]):
-            return "TARGET_HIT"
-        # Priority 3: Severe Market/Circuit-Breaker Emergency News Exit (checked right after SL/Target)
-        if severe_news_halt:
-            return "NEWS_RISK_EMERGENCY_EXIT"
-        # Priority 4: Holding Theta Decay Guardrail (respects trailing_activated)
-        if decay_eval["should_exit_for_decay"]:
-            self.log_thought("WARN", "THETA-GUARD", decay_eval["decay_exit_reason"])
-            return decay_eval["decay_exit_reason"].split(":")[0]
-
-        return None
+        if trail_msg:
+            self.log_thought("INFO", "TRAIL-SL", trail_msg)
+        if decay_msg:
+            self.log_thought("WARN", "THETA-GUARD", decay_msg)
+        return trigger
 
     def close_option_sell(self, exit_premium: float, exit_spot: float, reason: str) -> Optional[Dict[str, Any]]:
         pos = self.state.get("open_position")

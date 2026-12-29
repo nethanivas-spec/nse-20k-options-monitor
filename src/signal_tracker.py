@@ -1,25 +1,22 @@
 """
 Encrypted Signal Log & Hypothetical Outcome Tracker (Read-Only / Zero Trading Side Effects).
 
-Records directional signals (taken OR rejected) into `data/signals/YYYY-MM-DD.enc`
-using AES-256-GCM encryption, then tracks each contract's live price until close
-using the EXACT same paper-trade exit rules:
-  - Initial SL: 18% below slipped entry (`raw * 1.005 * 0.82`)
-  - Target: 32% above slipped entry (`raw * 1.005 * 1.32`)
-  - Trailing SL (with 2-tick freak-spike guard when jump > 6%):
-      * +14% confirmed peak -> locks `entry + roundtrip_fee_pts + 4%`
-      * +24% confirmed peak -> trails at `88%` of confirmed peak
-  - Mandatory square-off at 15:15 IST (`MANDATORY_1515_NSE_FNO_SQUAREOFF`)
-  - Slippage: 0.5% per leg + exact Groww NSE F&O charges (1 lot)
+Records directional signals into `data/signals/YYYY-MM-DD.enc` using AES-256-GCM
+encryption, calling the EXACT SAME shared exit function (`evaluate_position_exit` in
+`src/exit_logic.py`) as live paper trades.
 
-Deduplication rule ("one record per contract per setup"):
-  - While a signal for `contract` is still `OPEN`, no duplicate record is created.
-  - Once closed (or if synthetic), a new signal for the same `(contract, gate)` may
-    start only after a 15-minute cooldown (`SETUP_COOLDOWN_MINUTES = 15`) from the
-    prior signal's `time_ist`, OR immediately if the `gate` changed (a new setup).
-
-Synthetic data signals are clearly marked (`is_synthetic=True`, `excluded_from_results=True`)
-and strictly excluded from outcome statistics.
+Deduplication & Superseding Rules:
+  1. Only ONE `OPEN` rejected signal (`taken=False`) per `contract`, regardless of
+     rejection reason. Any reason/gate changes on later scans are appended to
+     `reason_history` inside that same record (preserving original entry price/time).
+  2. Once a rejected signal closes (or if synthetic), a new rejected signal for the
+     same `contract` may start only after a 15-minute cooldown (`SETUP_COOLDOWN_MINUTES`).
+  3. An actual paper BUY (`taken=True`) ALWAYS gets its own record at its real entry
+     price/time. If an `OPEN` rejected signal exists for the same `contract`, it is
+     marked `SUPERSEDED_BY_BUY` (`excluded_from_results=True`) so both are NEVER
+     counted as separate results.
+  4. Synthetic data signals are clearly marked (`is_synthetic=True`,
+     `excluded_from_results=True`) and strictly excluded from outcome statistics.
 """
 
 from __future__ import annotations
@@ -27,9 +24,10 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .crypto_publisher import load_encrypted_json, save_encrypted_json
+from .exit_logic import evaluate_position_exit, parse_ist_hhmm_minutes, SQUAREOFF_HHMM_MINUTES
 from .groww_broker import (
     calculate_nse_option_charges,
     estimate_option_roundtrip_charges,
@@ -41,7 +39,6 @@ SL_PCT = 0.18
 TARGET_PCT = 0.32
 SLIPPAGE_PCT = 0.005  # 0.5% per leg
 SETUP_COOLDOWN_MINUTES = 15
-SQUAREOFF_HHMM_MINUTES = 15 * 60 + 15  # 15:15 IST
 
 
 def _parse_ist_dt(ts_str: str) -> Optional[datetime]:
@@ -54,13 +51,6 @@ def _parse_ist_dt(ts_str: str) -> Optional[datetime]:
         except ValueError:
             continue
     return None
-
-
-def _is_at_or_after_1515(ts_str: str) -> bool:
-    dt = _parse_ist_dt(ts_str)
-    if dt is None:
-        return False
-    return (dt.hour * 60 + dt.minute) >= SQUAREOFF_HHMM_MINUTES
 
 
 def _compute_1lot_result(
@@ -110,8 +100,13 @@ def _find_matching_ltp(
     return None
 
 
+def _rt_fee_pts(entry_p: float, high_p: float, qty: int) -> Tuple[float, float]:
+    rt_info = estimate_option_roundtrip_charges(entry_p, high_p, qty)
+    return rt_info["breakeven_points_per_unit"], rt_info["total_roundtrip_charges"]
+
+
 class SignalTracker:
-    """Append-only encrypted per-day signal log with paper-identical exit tracking."""
+    """Append-only encrypted per-day signal log sharing the exact paper-trade exit engine."""
 
     def __init__(self, state_dir: str | Path, passcode: Optional[str]) -> None:
         self.state_dir = Path(state_dir)
@@ -149,37 +144,6 @@ class SignalTracker:
                 return True
         return False
 
-    def _should_skip_duplicate(
-        self,
-        existing_signals: List[Dict[str, Any]],
-        contract: str,
-        gate: str,
-        ts_str: str,
-    ) -> bool:
-        """
-        One record per contract per setup:
-        - Skip if an OPEN signal already exists for `contract` (with the same `gate`, or unless
-          the new signal is an `EXECUTED_BUY` upgrade? Keeping it strict: skip duplicate if same
-          `contract` is already OPEN with same `gate`, or if same `(contract, gate)` started < 15m ago).
-        - A new signal for the same `(contract, gate)` may start once the prior signal is closed
-          AND at least `SETUP_COOLDOWN_MINUTES` (15m) have passed.
-        """
-        curr_dt = _parse_ist_dt(ts_str)
-        for sig in reversed(existing_signals):
-            if str(sig.get("contract")) != str(contract):
-                continue
-            if str(sig.get("gate")) != str(gate):
-                continue
-            if sig.get("status") == "OPEN":
-                return True
-            prev_dt = _parse_ist_dt(str(sig.get("time_ist") or ""))
-            if curr_dt is not None and prev_dt is not None:
-                elapsed_min = (curr_dt - prev_dt).total_seconds() / 60.0
-                if elapsed_min < SETUP_COOLDOWN_MINUTES:
-                    return True
-            return False
-        return False
-
     def record_signal(
         self,
         *,
@@ -196,49 +160,113 @@ class SignalTracker:
         data_source: str,
         quote_time: str,
         is_synthetic: bool,
+        spot: float = 0.0,
+        iv_pct: float = 15.0,
+        already_slipped_entry: bool = False,
+        stop_loss_price: Optional[float] = None,
+        target_price: Optional[float] = None,
         time_ist: Optional[str] = None,
         date_str: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Records one signal per contract per setup into encrypted `data/signals/YYYY-MM-DD.enc`."""
+        """
+        Records a signal:
+        - If `taken=False`: strictly ONE `OPEN` rejected signal per `contract` regardless of reason.
+          If an `OPEN` rejected signal already exists for `contract`, appends any changed
+          `(gate, reason)` to `reason_history` on that record and returns `None`.
+        - If `taken=True`: always creates a new record at the actual paper BUY entry and
+          marks any `OPEN` rejected signal for the same `contract` as `SUPERSEDED_BY_BUY`
+          (`excluded_from_results=True`) so both are never counted separately.
+        """
         if not self.passcode:
             return None
         d = date_str or today_ist_str()
         ts = time_ist or now_ist_str()
-
         day_data = self.load_day(d)
-        if self._should_skip_duplicate(day_data.get("signals", []), contract, gate, ts):
-            return None
+        signals: List[Dict[str, Any]] = day_data.setdefault("signals", [])
+
+        if not taken:
+            # Rule 1: Only ONE open rejected signal per contract, whatever the reason.
+            for sig in reversed(signals):
+                if str(sig.get("contract")) != str(contract) or sig.get("taken"):
+                    continue
+                if sig.get("status") == "OPEN" and not sig.get("excluded_from_results"):
+                    hist: List[Dict[str, str]] = sig.setdefault("reason_history", [])
+                    new_reason = str(rejection_reason or gate)
+                    if not hist or hist[-1].get("gate") != str(gate) or hist[-1].get("reason") != new_reason:
+                        hist.append({"time_ist": ts, "gate": str(gate), "reason": new_reason})
+                        sig["last_seen_ist"] = ts
+                        self.save_day(day_data, d)
+                    return None
+                # Prior rejected signal is closed/excluded -> enforce 15-min cooldown
+                curr_dt = _parse_ist_dt(ts)
+                prev_dt = _parse_ist_dt(str(sig.get("time_ist") or ""))
+                if curr_dt is not None and prev_dt is not None:
+                    if (curr_dt - prev_dt).total_seconds() / 60.0 < SETUP_COOLDOWN_MINUTES:
+                        return None
+                break
 
         raw_price = round(float(price), 2)
-        slipped_entry = round(raw_price * (1.0 + SLIPPAGE_PCT), 2)
-        sl_price = round(slipped_entry * (1.0 - SL_PCT), 2)
-        tg_price = round(slipped_entry * (1.0 + TARGET_PCT), 2)
+        slipped_entry = raw_price if already_slipped_entry else round(raw_price * (1.0 + SLIPPAGE_PCT), 2)
+        sl_price = round(float(stop_loss_price), 2) if stop_loss_price is not None else round(slipped_entry * (1.0 - SL_PCT), 2)
+        tg_price = round(float(target_price), 2) if target_price is not None else round(slipped_entry * (1.0 + TARGET_PCT), 2)
         synth = bool(is_synthetic)
+        sig_id = f"SIG-{uuid.uuid4().hex[:8].upper()}"
 
+        if taken:
+            # Never count both an open rejected signal and the real paper BUY for the same contract
+            for sig in signals:
+                if (
+                    str(sig.get("contract")) == str(contract)
+                    and not sig.get("taken")
+                    and sig.get("status") == "OPEN"
+                ):
+                    sig["status"] = "SUPERSEDED"
+                    sig["outcome"] = "SUPERSEDED_BY_BUY"
+                    sig["excluded_from_results"] = True
+                    sig["superseded_by_trade_id"] = sig_id
+                    sig["exit_time_ist"] = ts
+
+        reason_hist = [] if taken else [{"time_ist": ts, "gate": str(gate), "reason": str(rejection_reason or gate)}]
         rec: Dict[str, Any] = {
-            "id": f"SIG-{uuid.uuid4().hex[:8].upper()}",
+            "id": sig_id,
             "time_ist": ts,
+            "entry_time_ist": ts,
             "contract": str(contract),
+            "contract_symbol": str(contract),
             "expiry": str(expiry),
             "strike": float(strike),
             "option_type": str(option_type).upper(),
             "lot_size": int(lot_size),
+            "qty": int(lot_size),
             "price": raw_price,
+            "entry_premium": slipped_entry,
             "slipped_entry_price": slipped_entry,
+            "entry_spot": round(float(spot), 2),
+            "last_spot": round(float(spot), 2),
+            "entry_iv": round(float(iv_pct), 2),
+            "last_iv": round(float(iv_pct), 2),
             "initial_stop_loss_price": sl_price,
             "stop_loss_price": sl_price,
+            "stop_loss_premium": sl_price,
             "target_price": tg_price,
+            "target_premium": tg_price,
             "highest_price_seen": slipped_entry,
+            "highest_premium_seen": slipped_entry,
             "pending_peak_price": slipped_entry,
+            "pending_peak_premium": slipped_entry,
+            "last_premium": slipped_entry,
             "trailing_activated": False,
+            "decay_status": {},
             "scores": dict(scores or {}),
             "taken": bool(taken),
             "gate": str(gate),
             "rejection_reason": None if taken else str(rejection_reason or gate),
+            "reason_history": reason_hist,
             "data_source": str(data_source),
             "quote_time": str(quote_time or ""),
             "is_synthetic": synth,
             "excluded_from_results": synth,
+            "superseded_by_trade_id": None,
             "status": "EXCLUDED_SYNTHETIC" if synth else "OPEN",
             "outcome": "EXCLUDED_SYNTHETIC" if synth else "OPEN",
             "last_price": raw_price,
@@ -252,62 +280,31 @@ class SignalTracker:
             "slippage_1lot": None,
         }
 
-        day_data["signals"].append(rec)
+        signals.append(rec)
         self.save_day(day_data, d)
         return rec
-
-    def _update_trailing_sl(self, sig: Dict[str, Any], live_ltp: float) -> None:
-        """Applies the same 2-tick freak-spike filter & +14%/+24% trailing SL as paper trades."""
-        prev_high = float(sig.get("highest_price_seen") or sig["slipped_entry_price"])
-        pending_high = float(sig.get("pending_peak_price") or prev_high)
-
-        if live_ltp > prev_high:
-            jump_pct = (live_ltp - prev_high) / max(1.0, prev_high)
-            two_tick_confirmed = pending_high > prev_high
-            if jump_pct <= 0.06 or two_tick_confirmed:
-                new_high = min(live_ltp, pending_high) if (two_tick_confirmed and jump_pct > 0.06) else live_ltp
-                sig["highest_price_seen"] = round(new_high, 2)
-                sig["pending_peak_price"] = round(live_ltp, 2)
-            else:
-                sig["pending_peak_price"] = round(live_ltp, 2)
-        else:
-            sig["pending_peak_price"] = round(live_ltp, 2)
-
-        entry_p = float(sig["slipped_entry_price"])
-        qty = int(sig["lot_size"])
-        confirmed_high = float(sig["highest_price_seen"])
-        confirmed_gain_pct = ((confirmed_high - entry_p) / max(0.05, entry_p)) * 100.0
-        rt_info = estimate_option_roundtrip_charges(entry_p, confirmed_high, qty)
-        fee_pts = rt_info["breakeven_points_per_unit"]
-
-        if confirmed_gain_pct >= 14.0:
-            locked_sl = round(max(float(sig["stop_loss_price"]), entry_p + fee_pts + (0.04 * entry_p)), 2)
-            if locked_sl > float(sig["stop_loss_price"]):
-                sig["stop_loss_price"] = locked_sl
-                sig["trailing_activated"] = True
-        if confirmed_gain_pct >= 24.0:
-            tight_sl = round(max(float(sig["stop_loss_price"]), confirmed_high * 0.88), 2)
-            sig["stop_loss_price"] = tight_sl
 
     def update_open_signals(
         self,
         chain_strikes: List[Dict[str, Any]],
         *,
         is_synthetic: bool,
+        live_spot: Optional[float] = None,
+        live_iv: Optional[float] = None,
+        severe_news_halt: bool = False,
         time_ist: Optional[str] = None,
         is_eod: bool = False,
         date_str: Optional[str] = None,
     ) -> int:
         """
-        Updates open tracked signals using live option-chain quotes and paper-trade exit rules:
-          1. Hard / Trailing Stop-Loss (`TRAILING_STOP_HIT` / `STOP_LOSS_HIT`)
-          2. Profit Target (`TARGET_HIT`)
-          3. Mandatory 15:15 IST square-off (`MANDATORY_1515_NSE_FNO_SQUAREOFF`)
-        Synthetic chains are ignored so clean signal results are never polluted.
+        Updates open tracked signals using the EXACT SAME shared `evaluate_position_exit`
+        function as paper trades (spike filter, trailing SL, theta decay exit, news halt exit,
+        and mandatory 15:15 IST square-off).
         """
         ts = time_ist or now_ist_str()
-        force_squareoff = bool(is_eod) or _is_at_or_after_1515(ts)
-        if not self.passcode or (is_synthetic and not force_squareoff):
+        ist_min = parse_ist_hhmm_minutes(ts)
+        force_squareoff = bool(is_eod) or (ist_min is not None and ist_min >= SQUAREOFF_HHMM_MINUTES)
+        if not self.passcode or (is_synthetic and not force_squareoff and not severe_news_halt):
             return 0
         d = date_str or today_ist_str()
         day_data = self.load_day(d)
@@ -328,14 +325,35 @@ class SignalTracker:
                     option_type=str(sig["option_type"]),
                 )
 
+            spot_for_eval = float(live_spot if live_spot is not None else (sig.get("last_spot") or sig.get("entry_spot") or 0.0))
             if live_ltp is not None:
                 sig["last_price"] = round(live_ltp, 2)
                 sig["last_seen_ist"] = ts
-                self._update_trailing_sl(sig, live_ltp)
+                # Keep mirrored paper-trade keys in sync before calling shared exit engine
+                sig["entry_premium"] = float(sig["slipped_entry_price"])
+                sig["stop_loss_premium"] = float(sig["stop_loss_price"])
+                sig["target_premium"] = float(sig["target_price"])
+                sig["highest_premium_seen"] = float(sig.get("highest_price_seen") or sig["slipped_entry_price"])
+                sig["pending_peak_premium"] = float(sig.get("pending_peak_price") or sig["slipped_entry_price"])
+
+                trigger, _, _ = evaluate_position_exit(
+                    sig,
+                    live_premium=live_ltp,
+                    live_spot=spot_for_eval,
+                    live_iv=live_iv,
+                    allow_price_triggers=not is_synthetic,
+                    severe_news_halt=severe_news_halt,
+                    roundtrip_fee_pts_fn=_rt_fee_pts,
+                    eval_time_ist_str=ts,
+                )
+
+                # Mirror updated exit state back to signal field names
+                sig["stop_loss_price"] = float(sig["stop_loss_premium"])
+                sig["highest_price_seen"] = float(sig["highest_premium_seen"])
+                sig["pending_peak_price"] = float(sig["pending_peak_premium"])
                 updated += 1
 
-                # Priority 1: Hard / Trailing Stop-Loss
-                if live_ltp <= float(sig["stop_loss_price"]):
+                if trigger:
                     calc = _compute_1lot_result(
                         slipped_entry=float(sig["slipped_entry_price"]),
                         raw_exit=live_ltp,
@@ -344,33 +362,32 @@ class SignalTracker:
                     sig.update(
                         {
                             "status": "CLOSED",
-                            "outcome": "TRAILING_STOP_HIT" if sig.get("trailing_activated") else "STOP_LOSS_HIT",
+                            "outcome": trigger,
                             "exit_time_ist": ts,
                             "exit_raw_price": round(live_ltp, 2),
                             **calc,
                         }
                     )
                     continue
+            elif severe_news_halt:
+                settle_px = float(sig.get("last_price") or sig["price"])
+                calc = _compute_1lot_result(
+                    slipped_entry=float(sig["slipped_entry_price"]),
+                    raw_exit=settle_px,
+                    lot_size=int(sig["lot_size"]),
+                )
+                sig.update(
+                    {
+                        "status": "CLOSED",
+                        "outcome": "NEWS_RISK_EMERGENCY_EXIT",
+                        "exit_time_ist": ts,
+                        "exit_raw_price": round(settle_px, 2),
+                        **calc,
+                    }
+                )
+                updated += 1
+                continue
 
-                # Priority 2: Profit Target
-                if live_ltp >= float(sig["target_price"]):
-                    calc = _compute_1lot_result(
-                        slipped_entry=float(sig["slipped_entry_price"]),
-                        raw_exit=live_ltp,
-                        lot_size=int(sig["lot_size"]),
-                    )
-                    sig.update(
-                        {
-                            "status": "CLOSED",
-                            "outcome": "TARGET_HIT",
-                            "exit_time_ist": ts,
-                            "exit_raw_price": round(live_ltp, 2),
-                            **calc,
-                        }
-                    )
-                    continue
-
-            # Priority 3: Mandatory 15:15 IST square-off (same as paper trades)
             if force_squareoff and sig.get("status") == "OPEN":
                 settle_px = float(sig.get("last_price") or sig["price"])
                 calc = _compute_1lot_result(
@@ -395,10 +412,16 @@ class SignalTracker:
 
 
 def summarize_signals(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregates signal log outcomes while strictly excluding synthetic signals."""
+    """Aggregates signal log outcomes while strictly excluding synthetic and superseded signals."""
     total = len(signals)
-    synthetic_excluded = sum(1 for s in signals if s.get("is_synthetic") or s.get("excluded_from_results"))
-    clean = [s for s in signals if not (s.get("is_synthetic") or s.get("excluded_from_results"))]
+    synthetic_excluded = sum(1 for s in signals if s.get("is_synthetic"))
+    superseded_excluded = sum(
+        1 for s in signals if s.get("superseded_by_trade_id") or s.get("status") == "SUPERSEDED"
+    )
+    clean = [
+        s for s in signals
+        if not (s.get("is_synthetic") or s.get("excluded_from_results") or s.get("superseded_by_trade_id") or s.get("status") == "SUPERSEDED")
+    ]
 
     outcomes: Dict[str, int] = {}
     clean_net_pnl = 0.0
@@ -408,7 +431,7 @@ def summarize_signals(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
     rejected_count = 0
     rejection_reasons: Dict[str, int] = {}
 
-    for s in signals:
+    for s in clean:
         if s.get("taken"):
             taken_count += 1
         else:
@@ -416,7 +439,6 @@ def summarize_signals(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
             reason_key = str(s.get("gate") or s.get("rejection_reason") or "UNKNOWN")
             rejection_reasons[reason_key] = rejection_reasons.get(reason_key, 0) + 1
 
-    for s in clean:
         out = str(s.get("outcome") or "OPEN")
         outcomes[out] = outcomes.get(out, 0) + 1
         pnl = s.get("net_pnl_1lot")
@@ -433,6 +455,7 @@ def summarize_signals(signals: List[Dict[str, Any]]) -> Dict[str, Any]:
         "taken_count": taken_count,
         "rejected_count": rejected_count,
         "synthetic_excluded_count": synthetic_excluded,
+        "superseded_excluded_count": superseded_excluded,
         "clean_signal_count": len(clean),
         "clean_outcomes": outcomes,
         "clean_wins": wins,

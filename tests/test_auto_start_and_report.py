@@ -25,8 +25,8 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
 
     # 1. Record a clean rejected signal (will hit TARGET)
     sig_tg = tracker.record_signal(
-        contract="NIFTY 29-Dec-2026 25300 CE",
-        expiry="29-Dec-2026",
+        contract="NIFTY 05-Jan-2027 25300 CE",
+        expiry="05-Jan-2027",
         strike=25300,
         option_type="CE",
         lot_size=65,
@@ -50,8 +50,8 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
 
     # 2. Record a clean taken signal (will hit STOP_LOSS)
     sig_sl = tracker.record_signal(
-        contract="NIFTY 29-Dec-2026 25200 PE",
-        expiry="29-Dec-2026",
+        contract="NIFTY 05-Jan-2027 25200 PE",
+        expiry="05-Jan-2027",
         strike=25200,
         option_type="PE",
         lot_size=65,
@@ -70,8 +70,8 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
 
     # 3. Record an EOD-open clean signal
     tracker.record_signal(
-        contract="NIFTY 29-Dec-2026 25400 CE",
-        expiry="29-Dec-2026",
+        contract="NIFTY 05-Jan-2027 25400 CE",
+        expiry="05-Jan-2027",
         strike=25400,
         option_type="CE",
         lot_size=65,
@@ -89,8 +89,8 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
 
     # 4. Record a SYNTHETIC signal -> MUST be marked & excluded
     sig_syn = tracker.record_signal(
-        contract="NIFTY 29-Dec-2026 25350 PE",
-        expiry="29-Dec-2026",
+        contract="NIFTY 05-Jan-2027 25350 PE",
+        expiry="05-Jan-2027",
         strike=25350,
         option_type="PE",
         lot_size=65,
@@ -153,7 +153,7 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
     assert loaded is not None
     by_contract = {s["contract"]: s for s in loaded["signals"]}
 
-    ce = by_contract["NIFTY 29-Dec-2026 25300 CE"]
+    ce = by_contract["NIFTY 05-Jan-2027 25300 CE"]
     assert ce["outcome"] == "TARGET_HIT"
     exp_exit = round(135.0 * 0.995, 2)
     exp_charges = round(
@@ -165,14 +165,14 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
     assert ce["charges_1lot"] == exp_charges
     assert ce["net_pnl_1lot"] == round((exp_exit - 100.5) * 65 - exp_charges, 2)
 
-    pe = by_contract["NIFTY 29-Dec-2026 25200 PE"]
+    pe = by_contract["NIFTY 05-Jan-2027 25200 PE"]
     assert pe["outcome"] == "STOP_LOSS_HIT"
     assert pe["net_pnl_1lot"] < 0
 
-    eod_ce = by_contract["NIFTY 29-Dec-2026 25400 CE"]
+    eod_ce = by_contract["NIFTY 05-Jan-2027 25400 CE"]
     assert eod_ce["outcome"] == "MANDATORY_1515_NSE_FNO_SQUAREOFF"
 
-    syn = by_contract["NIFTY 29-Dec-2026 25350 PE"]
+    syn = by_contract["NIFTY 05-Jan-2027 25350 PE"]
     assert syn["outcome"] == "EXCLUDED_SYNTHETIC"
     assert syn["net_pnl_1lot"] is None
 
@@ -295,7 +295,7 @@ def test_daily_report_metrics_encryption_and_safe_summary(tmp_path: Path) -> Non
     assert PASS not in md
 
 
-def test_signal_dedup_one_record_per_contract_per_setup(tmp_path: Path) -> None:
+def test_signal_dedup_one_open_rejected_per_contract_and_buy_supersedes(tmp_path: Path) -> None:
     tracker = SignalTracker(state_dir=tmp_path, passcode=PASS)
     date_str = "2026-12-29"
     base_kwargs = dict(
@@ -305,48 +305,196 @@ def test_signal_dedup_one_record_per_contract_per_setup(tmp_path: Path) -> None:
         option_type="CE",
         lot_size=65,
         price=100.0,
+        spot=25300.0,
+        iv_pct=14.0,
         scores={"ce_score": 0.62},
         taken=False,
-        gate="DECISION_THETA_RISK",
-        rejection_reason="Theta risk",
         data_source="nse-bse-mcp",
         quote_time="29-Dec-2026 10:00:00",
         is_synthetic=False,
         date_str=date_str,
     )
 
-    first = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:00:00 IST")
+    first = tracker.record_signal(
+        **base_kwargs,
+        gate="DECISION_THETA_RISK",
+        rejection_reason="Theta risk",
+        time_ist="2026-12-29 10:00:00 IST",
+    )
     assert first is not None
 
-    # Repeated scan while OPEN with same (contract, gate) -> skipped
-    dup_open = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:01:00 IST")
-    assert dup_open is None
-
-    # Different gate on same contract (new setup) -> allowed
-    new_setup = tracker.record_signal(
-        **{**base_kwargs, "gate": "EXECUTED_BUY", "taken": True, "rejection_reason": None},
+    # Reasons changing every scan while OPEN -> MUST keep ONE open rejected record & log reason_history
+    dup1 = tracker.record_signal(
+        **base_kwargs,
+        gate="QUANT_RR_OR_SCORE",
+        rejection_reason="Score 0.54 < 0.58",
+        time_ist="2026-12-29 10:01:00 IST",
+    )
+    dup2 = tracker.record_signal(
+        **base_kwargs,
+        gate="FINBERT_NEWS_VETO",
+        rejection_reason="Negative filing",
         time_ist="2026-12-29 10:02:00 IST",
     )
-    assert new_setup is not None
+    assert dup1 is None
+    assert dup2 is None
 
-    # Close the original DECISION_THETA_RISK signal via SL
-    tracker.update_open_signals(
-        [{"strike": 25300, "ce_ltp": 70.0}],
+    loaded = tracker.load_day(date_str)
+    assert len(loaded["signals"]) == 1
+    assert len(loaded["signals"][0]["reason_history"]) == 3
+    summary_rej = summarize_signals(loaded["signals"])
+    assert summary_rej["clean_signal_count"] == 1
+    assert summary_rej["rejected_count"] == 1
+
+    # An actual paper BUY gets its own record at its real entry and supersedes the open rejected signal
+    buy_rec = tracker.record_signal(
+        **{**base_kwargs, "price": 103.50, "taken": True, "already_slipped_entry": True},
+        gate="EXECUTED_BUY",
+        rejection_reason=None,
+        time_ist="2026-12-29 10:03:00 IST",
+    )
+    assert buy_rec is not None
+    assert buy_rec["entry_premium"] == 103.50
+
+    loaded_after = tracker.load_day(date_str)
+    assert len(loaded_after["signals"]) == 2
+    assert loaded_after["signals"][0]["status"] == "SUPERSEDED"
+    assert loaded_after["signals"][0]["outcome"] == "SUPERSEDED_BY_BUY"
+    assert loaded_after["signals"][0]["superseded_by_trade_id"] == buy_rec["id"]
+
+    # Never count both as separate results -> still strictly 1 clean result (the BUY)
+    summary_after = summarize_signals(loaded_after["signals"])
+    assert summary_after["clean_signal_count"] == 1
+    assert summary_after["taken_count"] == 1
+    assert summary_after["rejected_count"] == 0
+    assert summary_after["superseded_excluded_count"] == 1
+
+
+def test_shared_exit_engine_parity_paper_trade_vs_signal(tmp_path: Path) -> None:
+    """Same price series must give the exact same exit reason & SL state for both."""
+    date_str = "2026-12-29"
+    expiry = "05-Jan-2027"
+    strike = 25300.0
+    raw_entry = 100.0
+    slipped_entry = round(raw_entry * 1.005, 2)
+    sl_px = round(slipped_entry * 0.82, 2)
+    tg_px = round(slipped_entry * 1.32, 2)
+
+    # 1. Paper trade setup
+    ledger = GrowwOptionsLedger(state_dir=tmp_path / "paper", passcode=PASS)
+    ledger.open_option_buy(
+        underlying="NIFTY",
+        expiry=expiry,
+        strike=strike,
+        option_type="CE",
+        lot_size=65,
+        lots=1,
+        premium=raw_entry,
+        spot=25300.0,
+        iv_pct=14.0,
+        stop_loss_premium=sl_px,
+        target_premium=tg_px,
+        ml_confidence=0.60,
+        finbert_sentiment="neutral",
+        finbert_score=0.0,
+        ai_thesis="parity test",
+    )
+
+    # 2. Tracked signal setup (identical entry, SL, target, spot, IV)
+    tracker = SignalTracker(state_dir=tmp_path / "sig", passcode=PASS)
+    tracker.record_signal(
+        contract=f"NIFTY {expiry} {int(strike)} CE",
+        expiry=expiry,
+        strike=strike,
+        option_type="CE",
+        lot_size=65,
+        price=raw_entry,
+        spot=25300.0,
+        iv_pct=14.0,
+        scores={},
+        taken=False,
+        gate="QUANT_RR_OR_SCORE",
+        rejection_reason="parity test",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 10:00:00",
         is_synthetic=False,
-        time_ist="2026-12-29 10:05:00 IST",
+        time_ist=ledger.state["open_position"]["entry_time_ist"],
         date_str=date_str,
     )
 
-    # Same (contract, gate) within 15 min cooldown after start -> skipped
-    too_soon = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:10:00 IST")
-    assert too_soon is None
+    # Feed identical price series: freak spike -> confirmation -> pullback below trailed SL
+    series = [
+        (116.5, 25305.0, 14.0, False, "2026-12-29 10:01:00 IST"),  # single freak +16% jump (spot < 0.08%)
+        (116.0, 25305.0, 14.0, False, "2026-12-29 10:02:00 IST"),  # 2-tick confirms -> trail activates
+        (104.0, 25290.0, 14.0, False, "2026-12-29 10:03:00 IST"),  # pullback below trailed SL
+    ]
+    paper_exit = None
+    sig_exit = None
+    for prem, spot, iv, halt, ts_str in series:
+        if paper_exit is None:
+            paper_exit = ledger.refresh_holding_and_check_decay(
+                live_premium=prem,
+                live_spot=spot,
+                live_iv=iv,
+                allow_price_triggers=True,
+                severe_news_halt=halt,
+            )
+        if sig_exit is None:
+            tracker.update_open_signals(
+                [{"strike": strike, "ce_ltp": prem}],
+                is_synthetic=False,
+                live_spot=spot,
+                live_iv=iv,
+                severe_news_halt=halt,
+                time_ist=ts_str,
+                date_str=date_str,
+            )
+            s = tracker.load_day(date_str)["signals"][0]
+            if s["status"] == "CLOSED":
+                sig_exit = s["outcome"]
 
-    # Same (contract, gate) after 15 min cooldown & closed -> allowed
-    after_cooldown = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:20:00 IST")
-    assert after_cooldown is not None
+    s_final = tracker.load_day(date_str)["signals"][0]
+    p_final = ledger.state["open_position"]
+    assert paper_exit == "TRAILING_STOP_HIT"
+    assert sig_exit == paper_exit
+    assert s_final["trailing_activated"] is p_final["trailing_activated"]
+    assert s_final["stop_loss_price"] == p_final["stop_loss_premium"]
 
-    loaded = tracker.load_day(date_str)
-    assert len(loaded["signals"]) == 3
+    # Also confirm severe news halt parity
+    paper_halt = ledger.refresh_holding_and_check_decay(
+        live_premium=108.0, live_spot=25300.0, live_iv=14.0, severe_news_halt=True
+    )
+    assert paper_halt == "NEWS_RISK_EMERGENCY_EXIT"
+
+    tracker.record_signal(
+        contract=f"NIFTY {expiry} 25400 PE",
+        expiry=expiry,
+        strike=25400.0,
+        option_type="PE",
+        lot_size=65,
+        price=95.0,
+        spot=25300.0,
+        iv_pct=14.0,
+        scores={},
+        taken=False,
+        gate="QUANT_RR_OR_SCORE",
+        rejection_reason="halt test",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 10:00:00",
+        is_synthetic=False,
+        time_ist="2026-12-29 10:00:00 IST",
+        date_str=date_str,
+    )
+    tracker.update_open_signals(
+        [{"strike": 25400.0, "pe_ltp": 96.0}],
+        is_synthetic=False,
+        live_spot=25300.0,
+        live_iv=14.0,
+        severe_news_halt=True,
+        time_ist="2026-12-29 10:05:00 IST",
+        date_str=date_str,
+    )
+    assert tracker.load_day(date_str)["signals"][1]["outcome"] == paper_halt
 
 
 def test_signal_trailing_sl_spike_guard_and_1515_squareoff(tmp_path: Path) -> None:
@@ -406,8 +554,8 @@ def test_signal_trailing_sl_spike_guard_and_1515_squareoff(tmp_path: Path) -> No
 
     # 2. 15:15 IST mandatory square-off closes any OPEN signal automatically
     tracker.record_signal(
-        contract="NIFTY 29-Dec-2026 25400 PE",
-        expiry="29-Dec-2026",
+        contract="NIFTY 05-Jan-2027 25400 PE",
+        expiry="05-Jan-2027",
         strike=25400,
         option_type="PE",
         lot_size=65,
@@ -475,7 +623,7 @@ def test_open_signals_tracked_while_paper_trade_is_open(tmp_path: Path) -> None:
     }
     fake_now = IST.localize(datetime(2026, 12, 29, 10, 30, 0))
     with patch("src.runner.now_ist", return_value=fake_now), patch("src.signal_tracker.today_ist_str", return_value=date_str):
-        orch._update_signals_while_holding(open_pos, live_spot=25320.0, live_prem=92.0, used_synth_mtm=False)
+        orch._update_signals_while_holding(open_pos, live_spot=25320.0, live_prem=92.0, live_iv=14.0, used_synth_mtm=False)
 
     orch.mcp.get_nifty_option_chain_bundle.assert_called_once()
     tracked = orch.signal_tracker.load_day(date_str)["signals"][0]

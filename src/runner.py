@@ -269,7 +269,9 @@ class NseOptionsOrchestrator:
                     "EXECUTED_SELL",
                     f"SOLD {open_pos['contract_symbol']} @ ₹{closed['exit_premium']:.2f} ({trigger}) | Net P&L ₹{closed['net_pnl']:+.2f} after BUY+SELL charges.",
                 )
-                self._update_signals_while_holding(open_pos, live_spot, live_prem, used_synth_mtm)
+                self._update_signals_while_holding(
+                    open_pos, live_spot, live_prem, live_iv, used_synth_mtm, bool(news.get("severe_halt", False))
+                )
                 self.publish_state(force_git_push=True)
             else:
                 self.ledger.update_pipeline_stage(
@@ -277,7 +279,9 @@ class NseOptionsOrchestrator:
                     "HOLDING",
                     f"Holding {open_pos['contract_symbol']} (SL ₹{self.ledger.state['open_position']['stop_loss_premium']:.2f} / Target ₹{open_pos['target_premium']:.2f}).",
                 )
-                self._update_signals_while_holding(open_pos, live_spot, live_prem, used_synth_mtm)
+                self._update_signals_while_holding(
+                    open_pos, live_spot, live_prem, live_iv, used_synth_mtm, bool(news.get("severe_halt", False))
+                )
                 self.publish_state()
             return
 
@@ -493,19 +497,27 @@ class NseOptionsOrchestrator:
             self.signal_tracker.update_open_signals(
                 chain.get("strikes") or [],
                 is_synthetic=bool(chain.get("is_synthetic", False)),
+                live_spot=float(spot_info.get("nifty50") or 0.0),
+                severe_news_halt=bool(news_check.get("severe_halt", False)),
                 time_ist=now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
                 is_eod=False,
             )
             sig_cand = evaluation.get("candidate")
             if sig_cand:
                 is_taken = final_gate == "EXECUTED_BUY"
+                pos_now = self.ledger.state.get("open_position") if is_taken else None
                 self.signal_tracker.record_signal(
-                    contract=str(sig_cand["contract"]),
+                    contract=str((pos_now or {}).get("contract_symbol") or sig_cand["contract"]),
                     expiry=str(sig_cand.get("expiry") or chain.get("expiry") or ""),
                     strike=float(sig_cand["strike"]),
                     option_type=str(sig_cand["option_type"]),
                     lot_size=int(sig_cand.get("lot_size") or chain.get("lot_size") or 65),
-                    price=float(sig_cand["ltp"]),
+                    price=float(pos_now["entry_premium"]) if pos_now else float(sig_cand["ltp"]),
+                    already_slipped_entry=bool(pos_now),
+                    stop_loss_price=float(pos_now["stop_loss_premium"]) if pos_now else None,
+                    target_price=float(pos_now["target_premium"]) if pos_now else None,
+                    spot=float(pos_now["entry_spot"]) if pos_now else float(spot_info.get("nifty50") or 0.0),
+                    iv_pct=float(pos_now["entry_iv"]) if pos_now else float(sig_cand.get("iv_pct") or 15.0),
                     scores={
                         "ce_score": research.get("ce_score"),
                         "pe_score": research.get("pe_score"),
@@ -559,7 +571,9 @@ class NseOptionsOrchestrator:
         open_pos: dict,
         live_spot: float,
         live_prem: float,
+        live_iv: Optional[float],
         used_synth_mtm: bool,
+        severe_news_halt: bool = False,
     ) -> None:
         """Keeps tracking open signals (held contract + other open signals) while a paper trade is open."""
         try:
@@ -572,6 +586,9 @@ class NseOptionsOrchestrator:
             self.signal_tracker.update_open_signals(
                 [held_strike_row],
                 is_synthetic=bool(used_synth_mtm),
+                live_spot=live_spot,
+                live_iv=live_iv,
+                severe_news_halt=severe_news_halt,
                 time_ist=ts_str,
                 is_eod=False,
             )
@@ -586,6 +603,8 @@ class NseOptionsOrchestrator:
                 self.signal_tracker.update_open_signals(
                     chain.get("strikes") or [],
                     is_synthetic=bool(chain.get("is_synthetic", False)),
+                    live_spot=live_spot,
+                    severe_news_halt=severe_news_halt,
                     time_ist=ts_str,
                     is_eod=False,
                 )
