@@ -127,6 +127,8 @@ class NseOptionsOrchestrator:
         self._last_git_push_ts: float = 0.0
         self._last_signal_chain_poll_ts: float = 0.0
         self._news_thread: Optional[threading.Thread] = None
+        self._news_result_box: Optional[dict] = None
+        self._news_error_box: Optional[Exception] = None
 
     def publish_state(self, force_git_push: bool = False, require_push_success: bool = False) -> bool:
         self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
@@ -580,25 +582,41 @@ class NseOptionsOrchestrator:
 
     def _check_holding_news_with_timeout(self, option_type: str, timeout_sec: float = HOLD_NEWS_TIMEOUT_SEC) -> dict:
         """
-        Runs holding news cross-check in a daemon=True thread with a strict timeout (<= 5s)
-        and an in-flight guard so a hung call never stacks threads or blocks interpreter exit.
+        Runs holding news cross-check in a daemon=True thread with a strict timeout (<= 5s),
+        an in-flight guard (never stacks threads), and a result buffer so a late
+        `severe_halt=True` finishing after 5s is consumed on the very next poll (never dropped).
         """
+        # 1. Drain any result that finished in the background after a previous 5s timeout
+        if self._news_thread is not None and not self._news_thread.is_alive():
+            buffered = self._news_result_box
+            buffered_err = self._news_error_box
+            self._news_thread = None
+            self._news_result_box = None
+            self._news_error_box = None
+            if buffered is not None:
+                return buffered
+            if buffered_err is not None:
+                msg = f"Holding news check failed ({type(buffered_err).__name__}): {buffered_err}"
+                self.ledger.log_thought("WARN", "NEWS-ERR", msg)
+                return {"conflict": False, "severe_halt": False, "summary": msg}
+
         if self._news_thread is not None and self._news_thread.is_alive():
             msg = "Previous holding news check still running — skipping to avoid stacking threads."
             self.ledger.log_thought("WARN", "NEWS-SKIP-INFLIGHT", msg)
             return {"conflict": False, "severe_halt": False, "summary": msg}
 
-        result_box: dict = {}
-        error_box: dict = {}
-
         def _fetch_and_score() -> None:
             try:
                 headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
                 res = self.brain.crosscheck_news(headlines, option_type)
-                result_box["res"] = res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
+                self._news_result_box = (
+                    res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
+                )
             except Exception as exc:
-                error_box["exc"] = exc
+                self._news_error_box = exc
 
+        self._news_result_box = None
+        self._news_error_box = None
         t = threading.Thread(target=_fetch_and_score, name="holding-news-check", daemon=True)
         self._news_thread = t
         t.start()
@@ -608,12 +626,17 @@ class NseOptionsOrchestrator:
             msg = f"Holding news check timed out after {timeout_sec:.1f}s — continuing without blocking SL poll."
             self.ledger.log_thought("WARN", "NEWS-TIMEOUT", msg)
             return {"conflict": False, "severe_halt": False, "summary": msg}
-        if "exc" in error_box:
-            exc = error_box["exc"]
-            msg = f"Holding news check failed ({type(exc).__name__}): {exc}"
+
+        res = self._news_result_box
+        err = self._news_error_box
+        self._news_thread = None
+        self._news_result_box = None
+        self._news_error_box = None
+        if err is not None:
+            msg = f"Holding news check failed ({type(err).__name__}): {err}"
             self.ledger.log_thought("WARN", "NEWS-ERR", msg)
             return {"conflict": False, "severe_halt": False, "summary": msg}
-        return result_box.get("res", {"conflict": False, "severe_halt": False, "summary": "No news result"})
+        return res or {"conflict": False, "severe_halt": False, "summary": "No news result"}
 
     def _update_signals_while_holding(
         self,

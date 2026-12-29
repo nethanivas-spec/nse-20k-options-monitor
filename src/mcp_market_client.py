@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -98,6 +99,7 @@ class NseBseMcpClient:
         )
         self._proc: Optional[subprocess.Popen] = None
         self._req_id = 0
+        self._req_id_lock = threading.Lock()
         self._lot_cache: Dict[str, int] = dict(DEFAULT_NSE_LOTS)
         self._nse_http: Optional[requests.Session] = None
         self._nse_cookie_ts: float = 0.0
@@ -164,11 +166,13 @@ class NseBseMcpClient:
                     pass
         self._proc = None
 
-    def call_tool(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None, timeout: int = 22) -> Any:
-        self._req_id += 1
+    def call_tool(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None, timeout: int | float = 22) -> Any:
+        with self._req_id_lock:
+            self._req_id += 1
+            req_id = self._req_id
         payload = {
             "jsonrpc": "2.0",
-            "id": self._req_id,
+            "id": req_id,
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": arguments or {}},
         }
@@ -805,8 +809,13 @@ class NseBseMcpClient:
         headlines: List[str] = []
         seen_ids: set[str] = set()
 
-        # Pull general NSE corporate announcements + top NIFTY heavyweights
+        # Pull general NSE corporate announcements + top NIFTY heavyweights within ONE total <=5s budget
+        total_budget = max(0.5, min(5.0, float(timeout)))
+        deadline = time.monotonic() + total_budget
         for sym in (None, "HDFCBANK", "RELIANCE", "ICICIBANK", "INFY", "TCS"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                break
             try:
                 args: Dict[str, Any] = {
                     "from_date": start_dt.strftime("%Y-%m-%d"),
@@ -815,7 +824,7 @@ class NseBseMcpClient:
                 }
                 if sym:
                     args["symbol"] = sym
-                rows = self.call_tool("nse_corporate_announcements", args, timeout=max(1, min(5, int(timeout))))
+                rows = self.call_tool("nse_corporate_announcements", args, timeout=min(5.0, remaining))
                 if isinstance(rows, list):
                     for r in rows[:4]:
                         fid = str(r.get("seq_id") or r.get("an_dt") or r.get("dt") or "") + "|" + str(r.get("symbol") or sym or "")
