@@ -702,6 +702,108 @@ console.log(JSON.stringify(out));
     assert res["all_failed"]["ok"] is False
 
 
+def test_apps_script_trigger_morning_session_node_vm() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    gs_path = repo_root / "scripts" / "apps_script_alert.gs"
+    node = shutil.which("node")
+    if not node:
+        return
+
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+
+function runCase({ dateStr, dow, runs, token }) {
+  const calls = [];
+  const logs = [];
+  const ctx = {
+    console,
+    Date,
+    JSON,
+    Logger: { log: (m) => logs.push(String(m)) },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => (k === 'GH_ACTIONS_TOKEN' ? token : null)
+      })
+    },
+    Utilities: {
+      formatDate: (d, _tz, fmt) => {
+        if (fmt === 'u') return String(dow);
+        if (d instanceof Date && !isNaN(d.getTime())) {
+          // Return dateStr for "today" calls, ISO date for run.created_at
+          if (Math.abs(Date.now() - d.getTime()) < 5000) return dateStr;
+          return d.toISOString().slice(0, 10);
+        }
+        return dateStr;
+      }
+    },
+    UrlFetchApp: {
+      fetch: (url, opts) => {
+        calls.push({ url, method: (opts && opts.method) || 'get', payload: opts && opts.payload, hasAuth: Boolean(opts && opts.headers && opts.headers.Authorization) });
+        if (url.includes('/dispatches')) {
+          return { getResponseCode: () => 204, getContentText: () => '' };
+        }
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ workflow_runs: runs }) };
+      }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx);
+  const result = ctx.triggerMorningSession_();
+  const tokenLeaked = token ? logs.some((l) => l.includes(token)) : false;
+  return { result, calls, tokenLeaked };
+}
+
+const out = {
+  holiday: runCase({ dateStr: '2026-12-25', dow: 5, runs: [], token: 'FAKE_TEST_TOK_123' }),
+  already_running: runCase({
+    dateStr: '2026-12-29',
+    dow: 2,
+    runs: [{ status: 'in_progress', created_at: '2026-12-29T03:05:00Z' }],
+    token: 'FAKE_TEST_TOK_123'
+  }),
+  normal_dispatch: runCase({
+    dateStr: '2026-12-29',
+    dow: 2,
+    runs: [{ status: 'completed', conclusion: 'success', created_at: '2026-12-28T03:05:00Z' }],
+    token: 'FAKE_TEST_TOK_123'
+  })
+};
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run([node, "-e", harness, str(gs_path)], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout.strip())
+
+    # 1. Holiday skip -> zero HTTP calls
+    assert res["holiday"]["result"]["dispatched"] is False
+    assert res["holiday"]["result"]["reason"] == "holiday_or_weekend"
+    assert len(res["holiday"]["calls"]) == 0
+    assert res["holiday"]["tokenLeaked"] is False
+
+    # 2. Already running skip -> checked runs, NO dispatch call
+    assert res["already_running"]["result"]["dispatched"] is False
+    assert res["already_running"]["result"]["reason"] == "already_active_or_queued"
+    assert len(res["already_running"]["calls"]) == 1
+    assert res["already_running"]["tokenLeaked"] is False
+
+    # 3. Normal dispatch -> POST with exact mode="session" payload, auth header present, token never logged
+    nd = res["normal_dispatch"]
+    assert nd["result"]["dispatched"] is True
+    assert nd["result"]["statusCode"] == 204
+    assert nd["tokenLeaked"] is False
+    assert len(nd["calls"]) == 2
+    post = nd["calls"][1]
+    assert post["method"] == "post"
+    assert post["url"].endswith("/actions/workflows/indian_1k_mock_test.yml/dispatches")
+    assert post["hasAuth"] is True
+    assert json.loads(post["payload"]) == {"ref": "main", "inputs": {"mode": "session"}}
+
+
 def test_apps_script_alert_template_has_data_freshness_and_holiday_checks() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     gs_text = (repo_root / "scripts" / "apps_script_alert.gs").read_text(encoding="utf-8")

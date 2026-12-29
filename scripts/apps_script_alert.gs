@@ -161,6 +161,65 @@ function checkEngineHealthAt0900IST() {
   Logger.log("Alert email sent to " + email + ": " + issues.join(" | "));
 }
 
+function triggerMorningSession_() {
+  var todayIst = getTodayIST_();
+  if (isWeekendIST_() || NSE_HOLIDAYS[todayIst]) {
+    Logger.log("Skipping morning dispatch on weekend/NSE holiday: " + todayIst);
+    return { dispatched: false, reason: "holiday_or_weekend" };
+  }
+
+  // Check if a run is already active, queued, or waiting today to avoid duplicates
+  var runsUrl = "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME +
+    "/actions/workflows/" + WORKFLOW_FILE + "/runs?per_page=5";
+  var runsResp = UrlFetchApp.fetch(runsUrl, {
+    muteHttpExceptions: true,
+    headers: { "Accept": "application/vnd.github+json" }
+  });
+  if (runsResp.getResponseCode() === 200) {
+    var runsData = JSON.parse(runsResp.getContentText());
+    var runs = runsData.workflow_runs || [];
+    for (var i = 0; i < runs.length; i++) {
+      var r = runs[i];
+      var createdIst = Utilities.formatDate(new Date(r.created_at), "Asia/Kolkata", "yyyy-MM-dd");
+      if (createdIst === todayIst && (r.status === "in_progress" || r.status === "queued" || r.status === "waiting")) {
+        Logger.log("Skipping morning dispatch: run already " + r.status + " today (" + todayIst + ").");
+        return { dispatched: false, reason: "already_active_or_queued", status: r.status };
+      }
+    }
+  } else {
+    Logger.log("WARN: Could not verify existing runs (HTTP " + runsResp.getResponseCode() + "); proceeding carefully.");
+  }
+
+  var token = PropertiesService.getScriptProperties().getProperty("GH_ACTIONS_TOKEN");
+  if (!token || !token.trim()) {
+    Logger.log("ERROR: Script Property GH_ACTIONS_TOKEN is not set; skipping dispatch.");
+    return { dispatched: false, reason: "missing_token" };
+  }
+
+  var dispatchUrl = "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME +
+    "/actions/workflows/" + WORKFLOW_FILE + "/dispatches";
+  var payload = JSON.stringify({ ref: "main", inputs: { mode: "session" } });
+  var resp = UrlFetchApp.fetch(dispatchUrl, {
+    method: "post",
+    contentType: "application/json",
+    muteHttpExceptions: true,
+    headers: {
+      "Accept": "application/vnd.github+json",
+      "Authorization": "Bearer " + token.trim(),
+      "X-GitHub-Api-Version": "2022-11-28"
+    },
+    payload: payload
+  });
+  var code = resp.getResponseCode();
+  Logger.log("Morning dispatch response HTTP " + code + " (" + todayIst + ")");
+  return { dispatched: code === 204, statusCode: code };
+}
+
+// Public wrapper for Google Apps Script Time-driven Trigger dropdown (functions ending in _ are hidden)
+function triggerMorningSession() {
+  return triggerMorningSession_();
+}
+
 function testSendAlertEmail() {
   var email = getAlertEmail_();
   MailApp.sendEmail(
