@@ -75,16 +75,39 @@ function checkWorkflowStatus_(todayIst) {
   if (todayRuns.length === 0) {
     return { ok: false, reason: "No GitHub Actions run started today (" + todayIst + ")." };
   }
-  var latest = todayRuns[0];
-  var active = latest.status === "in_progress" || latest.status === "queued";
-  var succeeded = latest.status === "completed" && latest.conclusion === "success";
-  if (!active && !succeeded) {
-    return {
-      ok: false,
-      reason: "Latest run is status=" + latest.status + ", conclusion=" + latest.conclusion + " (" + latest.html_url + ")"
-    };
+
+  // Evaluate ALL runs today so a waiting/queued backup run never hides an active or succeeded run.
+  var activeRun = null;
+  var succeededRun = null;
+  var queuedRun = null;
+  for (var i = 0; i < todayRuns.length; i++) {
+    var r = todayRuns[i];
+    if (r.status === "in_progress") {
+      activeRun = r;
+      break;
+    }
+    if (!succeededRun && r.status === "completed" && r.conclusion === "success") {
+      succeededRun = r;
+    }
+    if (!queuedRun && (r.status === "queued" || r.status === "waiting")) {
+      queuedRun = r;
+    }
   }
-  return { ok: true, status: latest.status, conclusion: latest.conclusion, url: latest.html_url };
+  if (activeRun) {
+    return { ok: true, status: activeRun.status, conclusion: activeRun.conclusion, url: activeRun.html_url };
+  }
+  if (succeededRun) {
+    return { ok: true, status: succeededRun.status, conclusion: succeededRun.conclusion, url: succeededRun.html_url };
+  }
+  if (queuedRun) {
+    return { ok: true, status: queuedRun.status, conclusion: queuedRun.conclusion, url: queuedRun.html_url };
+  }
+
+  var latest = todayRuns[0];
+  return {
+    ok: false,
+    reason: "Latest run is status=" + latest.status + ", conclusion=" + latest.conclusion + " (" + latest.html_url + ")"
+  };
 }
 
 function checkDataFreshness_(todayIst) {

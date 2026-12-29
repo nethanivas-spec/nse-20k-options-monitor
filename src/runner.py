@@ -123,6 +123,7 @@ class NseOptionsOrchestrator:
         self.brain = NseOptionsBrain(llm_mode=llm_mode)
         self._trained_today: Optional[str] = None
         self._last_git_push_ts: float = 0.0
+        self._last_signal_chain_poll_ts: float = 0.0
 
     def publish_state(self, force_git_push: bool = False, require_push_success: bool = False) -> bool:
         self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
@@ -268,6 +269,7 @@ class NseOptionsOrchestrator:
                     "EXECUTED_SELL",
                     f"SOLD {open_pos['contract_symbol']} @ ₹{closed['exit_premium']:.2f} ({trigger}) | Net P&L ₹{closed['net_pnl']:+.2f} after BUY+SELL charges.",
                 )
+                self._update_signals_while_holding(open_pos, live_spot, live_prem, used_synth_mtm)
                 self.publish_state(force_git_push=True)
             else:
                 self.ledger.update_pipeline_stage(
@@ -275,6 +277,7 @@ class NseOptionsOrchestrator:
                     "HOLDING",
                     f"Holding {open_pos['contract_symbol']} (SL ₹{self.ledger.state['open_position']['stop_loss_premium']:.2f} / Target ₹{open_pos['target_premium']:.2f}).",
                 )
+                self._update_signals_while_holding(open_pos, live_spot, live_prem, used_synth_mtm)
                 self.publish_state()
             return
 
@@ -550,6 +553,44 @@ class NseOptionsOrchestrator:
             print(f"[CYCLE-LOG-WARN] {exc}", flush=True)
 
         self.publish_state(force_git_push=force_push_now)
+
+    def _update_signals_while_holding(
+        self,
+        open_pos: dict,
+        live_spot: float,
+        live_prem: float,
+        used_synth_mtm: bool,
+    ) -> None:
+        """Keeps tracking open signals (held contract + other open signals) while a paper trade is open."""
+        try:
+            ts_str = now_ist().strftime("%Y-%m-%d %H:%M:%S IST")
+            prefix = "ce" if str(open_pos.get("option_type", "CE")).upper() == "CE" else "pe"
+            held_strike_row = {
+                "strike": float(open_pos["strike"]),
+                f"{prefix}_ltp": float(live_prem),
+            }
+            self.signal_tracker.update_open_signals(
+                [held_strike_row],
+                is_synthetic=bool(used_synth_mtm),
+                time_ist=ts_str,
+                is_eod=False,
+            )
+
+            now_ts = time.time()
+            if (
+                self.signal_tracker.has_open_signals(exclude_contract=str(open_pos.get("contract_symbol") or ""))
+                and (now_ts - self._last_signal_chain_poll_ts) >= 60.0
+            ):
+                self._last_signal_chain_poll_ts = now_ts
+                chain = self.mcp.get_nifty_option_chain_bundle(spot_hint=live_spot)
+                self.signal_tracker.update_open_signals(
+                    chain.get("strikes") or [],
+                    is_synthetic=bool(chain.get("is_synthetic", False)),
+                    time_ist=ts_str,
+                    is_eod=False,
+                )
+        except Exception as exc:
+            print(f"[SIGNAL-HOLD-WARN] {exc}", flush=True)
 
     def run_market_session_loop(self, until_ist_hhmm: str = "15:33") -> None:
         dt = now_ist()

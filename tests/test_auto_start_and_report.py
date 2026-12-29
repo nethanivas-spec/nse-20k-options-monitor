@@ -139,7 +139,7 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
     )
     assert updated == 3
 
-    # EOD settles remaining OPEN 25400 CE
+    # EOD settles remaining OPEN 25400 CE using 15:15 mandatory square-off rule
     eod_updated = tracker.update_open_signals(
         [],
         is_synthetic=False,
@@ -170,7 +170,7 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
     assert pe["net_pnl_1lot"] < 0
 
     eod_ce = by_contract["NIFTY 29-Dec-2026 25400 CE"]
-    assert eod_ce["outcome"] == "EOD_CLOSE"
+    assert eod_ce["outcome"] == "MANDATORY_1515_NSE_FNO_SQUAREOFF"
 
     syn = by_contract["NIFTY 29-Dec-2026 25350 PE"]
     assert syn["outcome"] == "EXCLUDED_SYNTHETIC"
@@ -180,7 +180,11 @@ def test_signal_log_encrypted_tracking_and_synthetic_exclusion(tmp_path: Path) -
     assert summary["total_signals"] == 4
     assert summary["synthetic_excluded_count"] == 1
     assert summary["clean_signal_count"] == 3
-    assert summary["clean_outcomes"] == {"TARGET_HIT": 1, "STOP_LOSS_HIT": 1, "EOD_CLOSE": 1}
+    assert summary["clean_outcomes"] == {
+        "TARGET_HIT": 1,
+        "STOP_LOSS_HIT": 1,
+        "MANDATORY_1515_NSE_FNO_SQUAREOFF": 1,
+    }
 
 
 def test_nse_holiday_static_fallback_when_mcp_403() -> None:
@@ -289,6 +293,265 @@ def test_daily_report_metrics_encryption_and_safe_summary(tmp_path: Path) -> Non
     assert "Daily Engine Report — 2026-12-29" in md
     assert "1730.98" not in md
     assert PASS not in md
+
+
+def test_signal_dedup_one_record_per_contract_per_setup(tmp_path: Path) -> None:
+    tracker = SignalTracker(state_dir=tmp_path, passcode=PASS)
+    date_str = "2026-12-29"
+    base_kwargs = dict(
+        contract="NIFTY 29-Dec-2026 25300 CE",
+        expiry="29-Dec-2026",
+        strike=25300,
+        option_type="CE",
+        lot_size=65,
+        price=100.0,
+        scores={"ce_score": 0.62},
+        taken=False,
+        gate="DECISION_THETA_RISK",
+        rejection_reason="Theta risk",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 10:00:00",
+        is_synthetic=False,
+        date_str=date_str,
+    )
+
+    first = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:00:00 IST")
+    assert first is not None
+
+    # Repeated scan while OPEN with same (contract, gate) -> skipped
+    dup_open = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:01:00 IST")
+    assert dup_open is None
+
+    # Different gate on same contract (new setup) -> allowed
+    new_setup = tracker.record_signal(
+        **{**base_kwargs, "gate": "EXECUTED_BUY", "taken": True, "rejection_reason": None},
+        time_ist="2026-12-29 10:02:00 IST",
+    )
+    assert new_setup is not None
+
+    # Close the original DECISION_THETA_RISK signal via SL
+    tracker.update_open_signals(
+        [{"strike": 25300, "ce_ltp": 70.0}],
+        is_synthetic=False,
+        time_ist="2026-12-29 10:05:00 IST",
+        date_str=date_str,
+    )
+
+    # Same (contract, gate) within 15 min cooldown after start -> skipped
+    too_soon = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:10:00 IST")
+    assert too_soon is None
+
+    # Same (contract, gate) after 15 min cooldown & closed -> allowed
+    after_cooldown = tracker.record_signal(**base_kwargs, time_ist="2026-12-29 10:20:00 IST")
+    assert after_cooldown is not None
+
+    loaded = tracker.load_day(date_str)
+    assert len(loaded["signals"]) == 3
+
+
+def test_signal_trailing_sl_spike_guard_and_1515_squareoff(tmp_path: Path) -> None:
+    tracker = SignalTracker(state_dir=tmp_path, passcode=PASS)
+    date_str = "2026-12-29"
+
+    # 1. Trailing SL with 2-tick freak spike guard
+    sig = tracker.record_signal(
+        contract="NIFTY 29-Dec-2026 25300 CE",
+        expiry="29-Dec-2026",
+        strike=25300,
+        option_type="CE",
+        lot_size=65,
+        price=100.0,
+        scores={},
+        taken=False,
+        gate="QUANT_RR_OR_SCORE",
+        rejection_reason="test",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 10:00:00",
+        is_synthetic=False,
+        time_ist="2026-12-29 10:00:00 IST",
+        date_str=date_str,
+    )
+    assert sig is not None
+
+    # Single freak +16% tick -> pending only, trailing NOT activated yet
+    tracker.update_open_signals(
+        [{"strike": 25300, "ce_ltp": 116.5}],
+        is_synthetic=False,
+        time_ist="2026-12-29 10:01:00 IST",
+        date_str=date_str,
+    )
+    s = tracker.load_day(date_str)["signals"][0]
+    assert s["trailing_activated"] is False
+
+    # Second tick confirms above prev_high -> trailing activates (+14% rule)
+    tracker.update_open_signals(
+        [{"strike": 25300, "ce_ltp": 116.0}],
+        is_synthetic=False,
+        time_ist="2026-12-29 10:02:00 IST",
+        date_str=date_str,
+    )
+    s = tracker.load_day(date_str)["signals"][0]
+    assert s["trailing_activated"] is True
+    assert s["stop_loss_price"] > s["slipped_entry_price"]
+
+    # Price pulls back below trailed SL -> TRAILING_STOP_HIT
+    tracker.update_open_signals(
+        [{"strike": 25300, "ce_ltp": float(s["stop_loss_price"]) - 0.5}],
+        is_synthetic=False,
+        time_ist="2026-12-29 10:05:00 IST",
+        date_str=date_str,
+    )
+    s = tracker.load_day(date_str)["signals"][0]
+    assert s["outcome"] == "TRAILING_STOP_HIT"
+
+    # 2. 15:15 IST mandatory square-off closes any OPEN signal automatically
+    tracker.record_signal(
+        contract="NIFTY 29-Dec-2026 25400 PE",
+        expiry="29-Dec-2026",
+        strike=25400,
+        option_type="PE",
+        lot_size=65,
+        price=90.0,
+        scores={},
+        taken=False,
+        gate="QUANT_RR_OR_SCORE",
+        rejection_reason="test",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 14:00:00",
+        is_synthetic=False,
+        time_ist="2026-12-29 14:00:00 IST",
+        date_str=date_str,
+    )
+    tracker.update_open_signals(
+        [{"strike": 25400, "pe_ltp": 95.0}],
+        is_synthetic=False,
+        time_ist="2026-12-29 15:15:05 IST",
+        is_eod=False,
+        date_str=date_str,
+    )
+    s2 = tracker.load_day(date_str)["signals"][1]
+    assert s2["outcome"] == "MANDATORY_1515_NSE_FNO_SQUAREOFF"
+    assert s2["exit_raw_price"] == 95.0
+
+
+def test_open_signals_tracked_while_paper_trade_is_open(tmp_path: Path) -> None:
+    with patch("src.runner.NseBseMcpClient"), patch("src.runner.NseOptionsBrain"):
+        orch = NseOptionsOrchestrator(
+            repo_root=tmp_path,
+            passcode=PASS,
+            state_dir=tmp_path / "data",
+            llm_mode="finbert_only",
+            git_auto_push=False,
+        )
+    date_str = "2026-12-29"
+    # Open signal for a DIFFERENT contract than the held paper trade
+    orch.signal_tracker.record_signal(
+        contract="NIFTY 29-Dec-2026 25400 CE",
+        expiry="29-Dec-2026",
+        strike=25400,
+        option_type="CE",
+        lot_size=65,
+        price=100.0,
+        scores={},
+        taken=False,
+        gate="DECISION_THETA_RISK",
+        rejection_reason="Theta risk",
+        data_source="nse-bse-mcp",
+        quote_time="29-Dec-2026 10:00:00",
+        is_synthetic=False,
+        time_ist="2026-12-29 10:00:00 IST",
+        date_str=date_str,
+    )
+    orch.mcp.get_nifty_option_chain_bundle = MagicMock(
+        return_value={
+            "is_synthetic": False,
+            "strikes": [{"strike": 25400, "ce_ltp": 140.0}],
+        }
+    )
+    open_pos = {
+        "contract_symbol": "NIFTY 29-Dec-2026 25300 PE",
+        "strike": 25300,
+        "option_type": "PE",
+    }
+    fake_now = IST.localize(datetime(2026, 12, 29, 10, 30, 0))
+    with patch("src.runner.now_ist", return_value=fake_now), patch("src.signal_tracker.today_ist_str", return_value=date_str):
+        orch._update_signals_while_holding(open_pos, live_spot=25320.0, live_prem=92.0, used_synth_mtm=False)
+
+    orch.mcp.get_nifty_option_chain_bundle.assert_called_once()
+    tracked = orch.signal_tracker.load_day(date_str)["signals"][0]
+    assert tracked["outcome"] == "TARGET_HIT"
+
+
+def test_apps_script_alert_waiting_backup_does_not_hide_active_run() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    gs_path = repo_root / "scripts" / "apps_script_alert.gs"
+    gs_text = gs_path.read_text(encoding="utf-8")
+    assert "checkWorkflowStatus_" in gs_text
+    assert "checkDataFreshness_" in gs_text
+    assert "updated_hint" in gs_text
+    assert "NSE_HOLIDAYS" in gs_text
+    assert "MailApp.sendEmail" in gs_text
+    assert "testSendAlertEmail" in gs_text
+    assert "ghp_" not in gs_text
+    assert "github_pat_" not in gs_text
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+
+function runCase(runs) {
+  const ctx = {
+    console,
+    Date,
+    JSON,
+    Logger: { log: () => {} },
+    Utilities: {
+      formatDate: (d) => d.toISOString().slice(0, 10)
+    },
+    UrlFetchApp: {
+      fetch: () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ workflow_runs: runs })
+      })
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx);
+  return ctx.checkWorkflowStatus_("2026-12-29");
+}
+
+const out = {
+  waiting_then_active: runCase([
+    { status: "waiting", conclusion: null, created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
+    { status: "in_progress", conclusion: null, created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
+  ]),
+  failed_backup_then_active: runCase([
+    { status: "completed", conclusion: "cancelled", created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
+    { status: "in_progress", conclusion: null, created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
+  ]),
+  all_failed: runCase([
+    { status: "completed", conclusion: "failure", created_at: "2026-12-29T03:15:00Z", html_url: "u2" },
+    { status: "completed", conclusion: "cancelled", created_at: "2026-12-29T03:05:00Z", html_url: "u1" }
+  ])
+};
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run([node, "-e", harness, str(gs_path)], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout.strip())
+    assert res["waiting_then_active"]["ok"] is True
+    assert res["waiting_then_active"]["status"] == "in_progress"
+    assert res["failed_backup_then_active"]["ok"] is True
+    assert res["failed_backup_then_active"]["status"] == "in_progress"
+    assert res["all_failed"]["ok"] is False
 
 
 def test_apps_script_alert_template_has_data_freshness_and_holiday_checks() -> None:
