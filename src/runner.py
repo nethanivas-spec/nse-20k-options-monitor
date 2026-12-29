@@ -12,6 +12,7 @@ Executes the exact 5-step workflow every cycle:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import subprocess
 import time
@@ -27,6 +28,7 @@ from .signal_tracker import SignalTracker
 
 MAX_TRADES_PER_DAY = 2
 DAILY_MAX_LOSS_INR = -1200.0  # Max -6% of ₹20,000 principal in any single session
+HOLD_NEWS_TIMEOUT_SEC = 5.0   # Tight timeout so a hung news call cannot stall the 20s SL poll
 
 
 def parse_hhmm_to_minutes(hhmm: str) -> int:
@@ -234,19 +236,28 @@ class NseOptionsOrchestrator:
                 f"Monitoring held {open_pos['contract_symbol']} @ ₹{eval_prem:.2f}{mtm_tag} (Spot {live_spot:,.2f}, IV {live_iv}%).",
             )
 
-            headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
-            news = self.brain.crosscheck_news(headlines, open_pos["option_type"])
-            self.ledger.update_pipeline_stage("stage_3_news_crosscheck", "PASS" if not news["conflict"] else "WARN", news["summary"])
-
+            # Priority 1: Run hard price/time exit check (SL, trailing SL, Target, Theta, 15:15 square-off)
+            # BEFORE any news call so a slow/hung news endpoint can NEVER delay or block an exit.
             trigger = self.ledger.refresh_holding_and_check_decay(
                 live_premium=eval_prem,
                 live_spot=live_spot,
                 live_iv=live_iv,
                 allow_price_triggers=allow_price_triggers,
-                severe_news_halt=bool(news.get("severe_halt", False)),
+                severe_news_halt=False,
             )
             if ist_min >= parse_hhmm_to_minutes("15:15") and not trigger:
                 trigger = "MANDATORY_1515_NSE_FNO_SQUAREOFF"
+
+            news = {"conflict": False, "severe_halt": False, "summary": "Skipped (price/time exit triggered first)."}
+            if not trigger:
+                news = self._check_holding_news_with_timeout(open_pos["option_type"], timeout_sec=HOLD_NEWS_TIMEOUT_SEC)
+                if news.get("severe_halt"):
+                    trigger = "NEWS_RISK_EMERGENCY_EXIT"
+            self.ledger.update_pipeline_stage(
+                "stage_3_news_crosscheck",
+                "SKIP" if (trigger and trigger != "NEWS_RISK_EMERGENCY_EXIT") else ("WARN" if news.get("conflict") else "PASS"),
+                str(news.get("summary") or ""),
+            )
 
             ds = (self.ledger.state["open_position"] or {}).get("decay_status", {})
             dp = ds.get("profile", {})
@@ -565,6 +576,28 @@ class NseOptionsOrchestrator:
             print(f"[CYCLE-LOG-WARN] {exc}", flush=True)
 
         self.publish_state(force_git_push=force_push_now)
+
+    def _check_holding_news_with_timeout(self, option_type: str, timeout_sec: float = HOLD_NEWS_TIMEOUT_SEC) -> dict:
+        """Runs holding news cross-check with a strict non-blocking timeout (<= 5s)."""
+        def _fetch_and_score() -> dict:
+            headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
+            return self.brain.crosscheck_news(headlines, option_type)
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_fetch_and_score)
+        try:
+            res = future.result(timeout=timeout_sec)
+            return res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
+        except concurrent.futures.TimeoutError:
+            msg = f"Holding news check timed out after {timeout_sec:.1f}s — continuing without blocking SL poll."
+            self.ledger.log_thought("WARN", "NEWS-TIMEOUT", msg)
+            return {"conflict": False, "severe_halt": False, "summary": msg}
+        except Exception as exc:
+            msg = f"Holding news check failed ({type(exc).__name__}): {exc}"
+            self.ledger.log_thought("WARN", "NEWS-ERR", msg)
+            return {"conflict": False, "severe_halt": False, "summary": msg}
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _update_signals_while_holding(
         self,

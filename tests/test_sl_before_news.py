@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import time
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytz
+
+from src.runner import HOLD_NEWS_TIMEOUT_SEC, NseOptionsOrchestrator
+
+IST = pytz.timezone("Asia/Kolkata")
+PASS = "test-passcode-1234"
+
+
+def _make_orch_with_open_pos(tmp_path: Path) -> NseOptionsOrchestrator:
+    with patch("src.runner.NseBseMcpClient"), patch("src.runner.NseOptionsBrain"):
+        orch = NseOptionsOrchestrator(
+            repo_root=tmp_path,
+            passcode=PASS,
+            state_dir=tmp_path / "data",
+            llm_mode="finbert_only",
+            git_auto_push=False,
+        )
+    orch.brain.active_stack_label = "test-stack"
+    orch.ledger.open_option_buy(
+        underlying="NIFTY",
+        expiry="05-Jan-2027",
+        strike=25300.0,
+        option_type="PE",
+        lot_size=65,
+        lots=1,
+        premium=100.0,
+        spot=25300.0,
+        iv_pct=14.0,
+        stop_loss_premium=82.41,
+        target_premium=132.66,
+        ml_confidence=0.60,
+        finbert_sentiment="neutral",
+        finbert_score=0.0,
+        ai_thesis="sl before news test",
+    )
+    orch.mcp.get_nifty_spot_and_breadth = MagicMock(return_value={"nifty50": 25400.0, "nifty_change_pct": 0.4, "nifty_vwap": 25320.0, "india_vix": 13.0})
+    return orch
+
+
+def test_stop_loss_exits_without_calling_slow_news(tmp_path: Path) -> None:
+    assert HOLD_NEWS_TIMEOUT_SEC <= 5.0
+    orch = _make_orch_with_open_pos(tmp_path)
+
+    # Price drops below SL (82.41) -> MUST close immediately without calling news
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(78.0, 14.0, False))
+    news_called = {"count": 0}
+
+    def slow_news(*_a, **_kw):
+        news_called["count"] += 1
+        time.sleep(10.0)
+        return []
+
+    orch.mcp.get_nse_market_news_headlines = slow_news
+    orch.brain.crosscheck_news = MagicMock(return_value={"conflict": False, "severe_halt": False, "summary": "ok"})
+
+    fake_now = IST.localize(datetime(2026, 12, 29, 11, 0, 0))
+    t0 = time.perf_counter()
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+    elapsed = time.perf_counter() - t0
+
+    assert news_called["count"] == 0
+    orch.brain.crosscheck_news.assert_not_called()
+    assert orch.ledger.state["open_position"] is None
+    assert orch.ledger.state["closed_trades"][0]["exit_reason"] == "STOP_LOSS_HIT"
+    assert elapsed < 3.0
+
+
+def test_hung_news_times_out_within_5s_without_blocking_holding(tmp_path: Path) -> None:
+    orch = _make_orch_with_open_pos(tmp_path)
+
+    # Price is flat inside SL/Target -> still open, so news runs with <=5s timeout
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(100.0, 14.0, False))
+
+    def hung_news(*_a, **_kw):
+        time.sleep(10.0)
+        return ["late headline"]
+
+    orch.mcp.get_nse_market_news_headlines = hung_news
+    orch.brain.crosscheck_news = MagicMock(return_value={"conflict": False, "severe_halt": False, "summary": "ok"})
+
+    fake_now = IST.localize(datetime(2026, 12, 29, 11, 0, 0))
+    t0 = time.perf_counter()
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+    elapsed = time.perf_counter() - t0
+
+    assert orch.ledger.state["open_position"] is not None
+    assert elapsed < 7.0
+    assert "timed out" in orch.ledger.state["pipeline_stages"]["stage_3_news_crosscheck"]["summary"].lower()
+
+
+def test_severe_news_halt_still_exits_when_position_open(tmp_path: Path) -> None:
+    orch = _make_orch_with_open_pos(tmp_path)
+    orch.mcp.lookup_specific_option_quote = MagicMock(return_value=(100.0, 14.0, False))
+    orch.mcp.get_nse_market_news_headlines = MagicMock(return_value=["Trading halt announced"])
+    orch.brain.crosscheck_news = MagicMock(return_value={"conflict": True, "severe_halt": True, "summary": "Severe halt"})
+
+    fake_now = IST.localize(datetime(2026, 12, 29, 11, 0, 0))
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+
+    assert orch.ledger.state["open_position"] is None
+    assert orch.ledger.state["closed_trades"][0]["exit_reason"] == "NEWS_RISK_EMERGENCY_EXIT"
