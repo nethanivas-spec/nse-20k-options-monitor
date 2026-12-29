@@ -743,7 +743,7 @@ class NseBseMcpClient:
     # NSE Corporate Announcements & Circulars for Stage-3 News Cross-Check
     # ------------------------------------------------------------------
 
-    def get_nse_market_news_headlines(self, days_back: int = 1) -> List[str]:
+    def get_nse_market_news_headlines(self, days_back: int = 1, timeout: int = 5) -> List[str]:
         """
         Pulls today/overnight (`days_back=1`) material NSE corporate filings across top NIFTY 50 heavyweights.
         Cached for 5 minutes (300s) and stripped of compliance/board-meeting/rating/AGM boilerplate.
@@ -815,7 +815,7 @@ class NseBseMcpClient:
                 }
                 if sym:
                     args["symbol"] = sym
-                rows = self.call_tool("nse_corporate_announcements", args)
+                rows = self.call_tool("nse_corporate_announcements", args, timeout=max(1, min(5, int(timeout))))
                 if isinstance(rows, list):
                     for r in rows[:4]:
                         fid = str(r.get("seq_id") or r.get("an_dt") or r.get("dt") or "") + "|" + str(r.get("symbol") or sym or "")

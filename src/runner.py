@@ -12,9 +12,9 @@ Executes the exact 5-step workflow every cycle:
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -126,6 +126,7 @@ class NseOptionsOrchestrator:
         self._trained_today: Optional[str] = None
         self._last_git_push_ts: float = 0.0
         self._last_signal_chain_poll_ts: float = 0.0
+        self._news_thread: Optional[threading.Thread] = None
 
     def publish_state(self, force_git_push: bool = False, require_push_success: bool = False) -> bool:
         self.ledger.state["ai_stack_active"] = self.brain.active_stack_label
@@ -578,26 +579,41 @@ class NseOptionsOrchestrator:
         self.publish_state(force_git_push=force_push_now)
 
     def _check_holding_news_with_timeout(self, option_type: str, timeout_sec: float = HOLD_NEWS_TIMEOUT_SEC) -> dict:
-        """Runs holding news cross-check with a strict non-blocking timeout (<= 5s)."""
-        def _fetch_and_score() -> dict:
-            headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
-            return self.brain.crosscheck_news(headlines, option_type)
+        """
+        Runs holding news cross-check in a daemon=True thread with a strict timeout (<= 5s)
+        and an in-flight guard so a hung call never stacks threads or blocks interpreter exit.
+        """
+        if self._news_thread is not None and self._news_thread.is_alive():
+            msg = "Previous holding news check still running — skipping to avoid stacking threads."
+            self.ledger.log_thought("WARN", "NEWS-SKIP-INFLIGHT", msg)
+            return {"conflict": False, "severe_halt": False, "summary": msg}
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(_fetch_and_score)
-        try:
-            res = future.result(timeout=timeout_sec)
-            return res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
-        except concurrent.futures.TimeoutError:
+        result_box: dict = {}
+        error_box: dict = {}
+
+        def _fetch_and_score() -> None:
+            try:
+                headlines = self.mcp.get_nse_market_news_headlines(days_back=1)
+                res = self.brain.crosscheck_news(headlines, option_type)
+                result_box["res"] = res if isinstance(res, dict) else {"conflict": False, "severe_halt": False, "summary": "Invalid news payload"}
+            except Exception as exc:
+                error_box["exc"] = exc
+
+        t = threading.Thread(target=_fetch_and_score, name="holding-news-check", daemon=True)
+        self._news_thread = t
+        t.start()
+        t.join(timeout=timeout_sec)
+
+        if t.is_alive():
             msg = f"Holding news check timed out after {timeout_sec:.1f}s — continuing without blocking SL poll."
             self.ledger.log_thought("WARN", "NEWS-TIMEOUT", msg)
             return {"conflict": False, "severe_halt": False, "summary": msg}
-        except Exception as exc:
+        if "exc" in error_box:
+            exc = error_box["exc"]
             msg = f"Holding news check failed ({type(exc).__name__}): {exc}"
             self.ledger.log_thought("WARN", "NEWS-ERR", msg)
             return {"conflict": False, "severe_halt": False, "summary": msg}
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+        return result_box.get("res", {"conflict": False, "severe_halt": False, "summary": "No news result"})
 
     def _update_signals_while_holding(
         self,

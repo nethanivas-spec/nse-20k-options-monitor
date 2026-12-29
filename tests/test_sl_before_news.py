@@ -64,7 +64,6 @@ def test_stop_loss_exits_without_calling_slow_news(tmp_path: Path) -> None:
     t0 = time.perf_counter()
     with (
         patch("src.runner.now_ist", return_value=fake_now),
-        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
         patch("src.groww_broker.now_ist", return_value=fake_now),
         patch("src.runner.current_ist_minutes", return_value=11 * 60),
     ):
@@ -105,6 +104,21 @@ def test_hung_news_times_out_within_5s_without_blocking_holding(tmp_path: Path) 
     assert orch.ledger.state["open_position"] is not None
     assert elapsed < 7.0
     assert "timed out" in orch.ledger.state["pipeline_stages"]["stage_3_news_crosscheck"]["summary"].lower()
+    first_thread = orch._news_thread
+    assert first_thread is not None and first_thread.daemon is True and first_thread.is_alive()
+
+    # Second poll while hung daemon thread is still alive must NOT stack a new thread
+    t1 = time.perf_counter()
+    with (
+        patch("src.runner.now_ist", return_value=fake_now),
+        patch("src.exit_logic.evaluate_holding_decay_action", return_value={"should_exit_for_decay": False, "decay_exit_reason": ""}),
+        patch("src.groww_broker.now_ist", return_value=fake_now),
+        patch("src.runner.current_ist_minutes", return_value=11 * 60),
+    ):
+        orch.run_five_stage_cycle(allow_new_entries=False)
+    assert (time.perf_counter() - t1) < 2.0
+    assert orch._news_thread is first_thread
+    assert "still running" in orch.ledger.state["pipeline_stages"]["stage_3_news_crosscheck"]["summary"].lower()
 
 
 def test_severe_news_halt_still_exits_when_position_open(tmp_path: Path) -> None:
