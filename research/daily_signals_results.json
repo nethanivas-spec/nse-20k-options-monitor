@@ -1,0 +1,156 @@
+{
+  "meta": {
+    "raw_rows": 4172,
+    "clean_rows": 4172,
+    "bad_or_dropped_rows": 0,
+    "date_start": "2010-01-04",
+    "date_end": "2026-12-29",
+    "years_spanned": 16.98,
+    "dev_eligible_days": 2986,
+    "dev_range": "2010-10-19 .. 2022-12-26",
+    "oos_eligible_days": 979,
+    "oos_range": "2023-01-02 .. 2026-12-22"
+  },
+  "results": {
+    "20d_breakout__LONG": {
+      "dev_le_2022": {
+        "trades": 170,
+        "win_rate_pct": 49.4,
+        "mean_net_pct": -0.111,
+        "cum_net_pct": -18.97,
+        "profit_factor": 0.83,
+        "max_loss_streak": 9,
+        "max_dd_pct": 35.42,
+        "rand_same_dir_mean_pct": -0.047,
+        "rand_same_dir_p90_pct": 0.135,
+        "rand_coinflip_mean_pct": -0.067,
+        "pct_vs_same_dir_rand": 33.0
+      },
+      "oos_2023_plus": {
+        "trades": 51,
+        "win_rate_pct": 43.1,
+        "mean_net_pct": -0.122,
+        "cum_net_pct": -6.64,
+        "profit_factor": 0.81,
+        "max_loss_streak": 4,
+        "max_dd_pct": 15.39,
+        "rand_same_dir_mean_pct": -0.029,
+        "rand_same_dir_p90_pct": 0.22,
+        "rand_coinflip_mean_pct": -0.087,
+        "pct_vs_same_dir_rand": 31.6
+      },
+      "verdict": "FAIL",
+      "checks": {
+        "sample_size": true,
+        "net_profit_and_pf": false,
+        "beats_random_timing": false,
+        "drawdown_le_20pct": false
+      }
+    },
+    "20d_breakout__SHORT": {
+      "dev_le_2022": {
+        "trades": 95,
+        "win_rate_pct": 42.1,
+        "mean_net_pct": -0.418,
+        "cum_net_pct": -34.54,
+        "profit_factor": 0.63,
+        "max_loss_streak": 7,
+        "max_dd_pct": 41.28,
+        "rand_same_dir_mean_pct": -0.113,
+        "rand_same_dir_p90_pct": 0.14,
+        "rand_coinflip_mean_pct": -0.072,
+        "pct_vs_same_dir_rand": 6.2
+      },
+      "oos_2023_plus": {
+        "trades": 30,
+        "win_rate_pct": 40.0,
+        "mean_net_pct": -0.275,
+        "cum_net_pct": -8.26,
+        "profit_factor": 0.63,
+        "max_loss_streak": 5,
+        "max_dd_pct": 13.1,
+        "rand_same_dir_mean_pct": -0.162,
+        "rand_same_dir_p90_pct": 0.165,
+        "rand_coinflip_mean_pct": -0.083,
+        "pct_vs_same_dir_rand": 33.0
+      },
+      "verdict": "FAIL",
+      "checks": {
+        "sample_size": true,
+        "net_profit_and_pf": false,
+        "beats_random_timing": false,
+        "drawdown_le_20pct": false
+      }
+    },
+    "pullback_trend__LONG": {
+      "dev_le_2022": {
+        "trades": 222,
+        "win_rate_pct": 51.8,
+        "mean_net_pct": -0.107,
+        "cum_net_pct": -24.47,
+        "profit_factor": 0.87,
+        "max_loss_streak": 7,
+        "max_dd_pct": 38.0,
+        "rand_same_dir_mean_pct": -0.046,
+        "rand_same_dir_p90_pct": 0.108,
+        "rand_coinflip_mean_pct": -0.076,
+        "pct_vs_same_dir_rand": 31.1
+      },
+      "oos_2023_plus": {
+        "trades": 73,
+        "win_rate_pct": 50.7,
+        "mean_net_pct": -0.057,
+        "cum_net_pct": -4.89,
+        "profit_factor": 0.9,
+        "max_loss_streak": 3,
+        "max_dd_pct": 10.17,
+        "rand_same_dir_mean_pct": -0.018,
+        "rand_same_dir_p90_pct": 0.173,
+        "rand_coinflip_mean_pct": -0.09,
+        "pct_vs_same_dir_rand": 40.5
+      },
+      "verdict": "FAIL",
+      "checks": {
+        "sample_size": true,
+        "net_profit_and_pf": false,
+        "beats_random_timing": false,
+        "drawdown_le_20pct": false
+      }
+    },
+    "pullback_trend__SHORT": {
+      "dev_le_2022": {
+        "trades": 90,
+        "win_rate_pct": 42.2,
+        "mean_net_pct": -0.166,
+        "cum_net_pct": -16.18,
+        "profit_factor": 0.84,
+        "max_loss_streak": 8,
+        "max_dd_pct": 31.26,
+        "rand_same_dir_mean_pct": -0.109,
+        "rand_same_dir_p90_pct": 0.167,
+        "rand_coinflip_mean_pct": -0.078,
+        "pct_vs_same_dir_rand": 40.3
+      },
+      "oos_2023_plus": {
+        "trades": 29,
+        "win_rate_pct": 48.3,
+        "mean_net_pct": -0.467,
+        "cum_net_pct": -13.32,
+        "profit_factor": 0.6,
+        "max_loss_streak": 3,
+        "max_dd_pct": 15.02,
+        "rand_same_dir_mean_pct": -0.167,
+        "rand_same_dir_p90_pct": 0.169,
+        "rand_coinflip_mean_pct": -0.08,
+        "pct_vs_same_dir_rand": 13.0
+      },
+      "verdict": "FAIL",
+      "checks": {
+        "sample_size": true,
+        "net_profit_and_pf": false,
+        "beats_random_timing": false,
+        "drawdown_le_20pct": false
+      }
+    }
+  }
+}
